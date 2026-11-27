@@ -1783,6 +1783,7 @@ export class FezRenderer implements RendererController {
       ? state.firstPerson.yaw
       : state.viewRotation.currentYaw;
     this.skyMaterial.uniforms.uLightningFlash.value = lightning;
+    this.skyMaterial.uniforms.uAspect.value = Math.max(0.35, this.viewportW / Math.max(1, this.viewportH));
 
     // Animated water & waterfall uniforms (Water adapts dynamically to Dawn/Day/Dusk/Night!)
     this.waterMaterial.uniforms.uTime.value = this.elapsedTime;

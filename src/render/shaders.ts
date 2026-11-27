@@ -281,6 +281,7 @@ const SKY_FRAG = /* glsl */ `
   uniform float uNightFactor;
   uniform float uCameraYaw;
   uniform float uLightningFlash;
+  uniform float uAspect;
 
   varying vec2 vScreenUv;
 
@@ -292,6 +293,7 @@ const SKY_FRAG = /* glsl */ `
 
   void main() {
     float y = clamp(vScreenUv.y, 0.0, 1.0);
+    float aspect = max(0.35, uAspect);
     // Lush vertical gradient with soft horizon bloom
     vec3 sky = mix(uHorizonColor, uZenithColor, pow(y, 0.72));
     float horizonGlow = exp(-abs(y - 0.18) * 5.2) * (0.28 + 0.25 * (1.0 - uNightFactor));
@@ -301,14 +303,15 @@ const SKY_FRAG = /* glsl */ `
     float yawShift = fract(uCameraYaw / 6.2831853);
     vec2 starUv = vec2(fract(vScreenUv.x + yawShift * 0.65), y);
 
-    // Pixel-quantized sky coordinates for authentic pixel-art sun, moon, stars, clouds
-    vec2 pxGrid = floor(vec2(vScreenUv.x * 240.0, vScreenUv.y * 135.0)) / vec2(240.0, 135.0);
+    // Aspect-correct square pixel-quantized sky coordinates (crisp circles on landscape & portrait!)
+    vec2 gridRes = vec2(max(80.0, floor(135.0 * aspect)), 135.0);
+    vec2 pxGrid = floor(vScreenUv * gridRes) / gridRes;
 
     // Sun position across daylight arc (0.22..0.82 dayFraction)
     float sunPhase = clamp((uDayFraction - 0.16) / 0.68, 0.0, 1.0);
     float sunVisible = sin(sunPhase * 3.14159265) * (1.0 - uNightFactor * 0.85);
     vec2 sunPos = vec2(fract(0.76 - sunPhase * 0.52 + yawShift * 0.35), 0.24 + sin(sunPhase * 3.14159265) * 0.54);
-    vec2 sunDelta = (pxGrid - sunPos) * vec2(1.777, 1.0);
+    vec2 sunDelta = (pxGrid - sunPos) * vec2(aspect, 1.0);
     float sunDist = length(sunDelta);
     if (sunVisible > 0.02) {
       float halo = exp(-sunDist * 6.5) * 0.45 * sunVisible;
@@ -320,19 +323,19 @@ const SKY_FRAG = /* glsl */ `
     // Moon disc visible at Night & late Dusk
     if (uNightFactor > 0.08) {
       vec2 moonPos = vec2(fract(0.28 + yawShift * 0.35), 0.72);
-      vec2 moonDelta = (pxGrid - moonPos) * vec2(1.777, 1.0);
+      vec2 moonDelta = (pxGrid - moonPos) * vec2(aspect, 1.0);
       float moonDist = length(moonDelta);
       float moonDisc = step(moonDist, 0.044);
-      float crescentCut = step(length((pxGrid - (moonPos + vec2(0.015, 0.008))) * vec2(1.777, 1.0)), 0.038);
+      float crescentCut = step(length((pxGrid - (moonPos + vec2(0.015 / aspect * 1.777, 0.008))) * vec2(aspect, 1.0)), 0.038);
       float moonMask = clamp(moonDisc - crescentCut * 0.75, 0.0, 1.0) * uNightFactor;
       float moonHalo = exp(-moonDist * 8.0) * 0.32 * uNightFactor;
       sky += vec3(0.65, 0.82, 1.0) * moonHalo;
       sky = mix(sky, vec3(0.95, 0.98, 1.0), moonMask);
     }
 
-    // Crisp twinkling pixel starfield at Dusk & Night
+    // Crisp twinkling square pixel starfield at Dusk & Night
     if (uNightFactor > 0.05 && y > 0.22) {
-      vec2 cell = floor(vec2(starUv.x * 160.0, starUv.y * 90.0));
+      vec2 cell = floor(vec2(starUv.x * max(50.0, floor(90.0 * aspect)), starUv.y * 90.0));
       float h = hash21(cell);
       if (h > 0.982) {
         float twinkle = 0.55 + 0.45 * sin(uTime * (2.2 + h * 5.0) + h * 40.0);
@@ -412,6 +415,7 @@ export function createSkyDomeMaterial(): THREE.ShaderMaterial {
       uNightFactor: { value: 0 },
       uCameraYaw: { value: 0 },
       uLightningFlash: { value: 0 },
+      uAspect: { value: 16 / 9 },
     },
     vertexShader: SKY_VERT,
     fragmentShader: SKY_FRAG,

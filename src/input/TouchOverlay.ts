@@ -71,8 +71,10 @@ const TOUCH_OVERLAY_CSS = `
 
 .kf-touch-top {
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-end;
   align-items: center;
+  gap: 8px;
+  padding-top: 48px;
   width: 100%;
   pointer-events: none;
 }
