@@ -21,7 +21,7 @@ import type {
 } from '../../contracts/index.ts';
 import { TRILE_ID } from '../triles.ts';
 
-class TrileGridBuilder {
+export class TrileGridBuilder {
   private readonly map = new Map<string, TrileInstance>();
 
   set(x: number, y: number, z: number, trileId: number, phi: 0 | 1 | 2 | 3 = 0): void {
@@ -303,6 +303,36 @@ function buildVillageIsland(): LevelDef {
       targetDoorId: 'door_nature_to_village',
       label: 'Nature & Coastal Hub',
     },
+    {
+      id: 'door_village_to_gomez',
+      x: 6,
+      y: 10,
+      z: 7,
+      face: 'Front',
+      targetRoom: 'gomez_house_2d',
+      targetDoorId: 'door_gomez_to_village',
+      label: "Gomez's Bedroom",
+    },
+    {
+      id: 'door_village_to_boiler',
+      x: 4,
+      y: 4,
+      z: 11,
+      face: 'Front',
+      targetRoom: 'boileroom',
+      targetDoorId: 'door_boiler_to_village',
+      label: 'Village Boiler Room',
+    },
+    {
+      id: 'door_village_to_school',
+      x: 12,
+      y: 7,
+      z: 8,
+      face: 'Front',
+      targetRoom: 'school',
+      targetDoorId: 'door_school_to_village',
+      label: 'Village Schoolhouse',
+    },
   ];
 
   const entities: EntityPlacement[] = [
@@ -486,7 +516,7 @@ function buildVillageIsland(): LevelDef {
     liquidType: 'None',
     liquidHeight: 0,
     nodePos: { x: 0, y: 0, z: 0 },
-    mapNeighbors: ['nature_hub'],
+    mapNeighbors: ['gomez_house_2d', 'boileroom', 'school', 'nature_hub'],
     triles: g.build(),
     artObjects,
     doors,
@@ -712,6 +742,76 @@ function buildNatureHub(): LevelDef {
       targetDoorId: 'door_bell_to_nature',
       label: 'Ancient Bell Sanctuary',
     },
+    {
+      id: 'door_nature_to_waterfall',
+      x: 11,
+      y: 4,
+      z: 10,
+      face: 'Front',
+      targetRoom: 'waterfall',
+      targetDoorId: 'door_waterfall_to_nature',
+      label: 'Waterfall Cavern',
+    },
+    {
+      id: 'door_nature_to_lighthouse',
+      x: 16,
+      y: 4,
+      z: 15,
+      face: 'Front',
+      targetRoom: 'lighthouse',
+      targetDoorId: 'door_lighthouse_to_nature',
+      label: 'Coastal Lighthouse',
+    },
+    {
+      id: 'door_nature_to_industrial',
+      x: 18,
+      y: 6,
+      z: 15,
+      face: 'Right',
+      targetRoom: 'industrial_hub',
+      targetDoorId: 'door_industrial_to_nature',
+      label: 'Industrial Foundry Hub',
+    },
+    {
+      id: 'door_nature_to_sewer',
+      x: 7,
+      y: 4,
+      z: 12,
+      face: 'Left',
+      targetRoom: 'sewer_hub',
+      targetDoorId: 'door_sewer_to_nature',
+      label: 'Sewer Cistern Hub',
+    },
+    {
+      id: 'door_nature_to_graveyard',
+      x: 15,
+      y: 4,
+      z: 10,
+      face: 'Back',
+      targetRoom: 'graveyard_gate',
+      targetDoorId: 'door_graveyard_to_nature',
+      label: 'Moonlit Graveyard Gate',
+    },
+    {
+      id: 'door_nature_to_zu',
+      x: 18,
+      y: 8,
+      z: 9,
+      face: 'Back',
+      targetRoom: 'zu_city_ruins',
+      targetDoorId: 'door_zu_to_nature',
+      label: 'Ancient Zu City Ruins',
+    },
+    {
+      id: 'door_nature_to_memory',
+      x: 9,
+      y: 12,
+      z: 7,
+      face: 'Front',
+      targetRoom: 'memory_core',
+      targetDoorId: 'door_memory_to_nature',
+      label: 'Hyper-Prism Memory Core',
+    },
   ];
 
   const entities: EntityPlacement[] = [
@@ -854,7 +954,17 @@ function buildNatureHub(): LevelDef {
     liquidHeight: 2.2,
     hasWarpGate: true,
     nodePos: { x: 4, y: 0, z: 0 },
-    mapNeighbors: ['villageville_3d', 'bell_tower'],
+    mapNeighbors: [
+      'villageville_3d',
+      'waterfall',
+      'lighthouse',
+      'bell_tower',
+      'industrial_hub',
+      'sewer_hub',
+      'graveyard_gate',
+      'zu_city_ruins',
+      'memory_core',
+    ],
     triles: g.build(),
     artObjects,
     doors,

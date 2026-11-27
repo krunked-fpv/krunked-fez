@@ -11,7 +11,7 @@ import {
 } from '../src/contracts/index.ts';
 import { ALL_TRILE_DEFS, TRILE_DEFS, getTrileDef } from '../src/data/triles.ts';
 import { SKIES, getSkyPalette, sampleSkyColors } from '../src/data/skies.ts';
-import { ALL_LEVELS } from '../src/data/levels/index.ts';
+import { ALL_LEVELS, WAVE1_FLAGSHIP_LEVELS } from '../src/data/levels/index.ts';
 import { createWorldProvider } from '../src/sim/world.ts';
 import {
   ALT_BELL_OBELISK_CODE,
@@ -257,7 +257,11 @@ describe('Wave 1 Flagship Rooms — Grounding, Geometry & Reachability', () => {
 
   it('exposes all 3 flagship rooms with unique trile coords and grounded spawns/doors/entities', () => {
     const roomIds = ['villageville_3d', 'nature_hub', 'bell_tower'];
-    expect(ALL_LEVELS.map((l) => l.id)).toEqual(roomIds);
+    expect(WAVE1_FLAGSHIP_LEVELS.map((l) => l.id)).toEqual(roomIds);
+    expect(ALL_LEVELS.length).toBeGreaterThanOrEqual(3);
+    for (const id of roomIds) {
+      expect(ALL_LEVELS.some((l) => l.id === id)).toBe(true);
+    }
 
     for (const roomId of roomIds) {
       expect(world.hasLevel(roomId)).toBe(true);
@@ -644,9 +648,9 @@ describe('Puzzle Mechanics, Collectibles & Room Transitions', () => {
     expect(world.tryInteract(state, bell, input)).toBe(true);
     expect(state.roomId).toBe('nature_hub');
 
-    // Map graph connectivity across all 3 rooms
+    // Map graph connectivity across flagship rooms (and full expanded MapTree)
     const graph = getMapGraphInfo(world.getAllLevels(), state);
-    expect(graph.nodes.length).toBe(3);
+    expect(graph.nodes.length).toBeGreaterThanOrEqual(3);
     expect(graph.totalVisited).toBe(3);
     expect(graph.warpGateRooms).toContain('nature_hub');
     expect(

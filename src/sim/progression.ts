@@ -1,6 +1,7 @@
 // ============================================================================
 // krunked FEZ — Progression & Collectible Accounting
-// Pure deterministic collectible pickup, cube assembly, and room completion.
+// Pure deterministic collectible pickup, cube assembly, room completion,
+// and full-campaign collectible tally verification.
 // ZERO DOM, Three.js, Audio, or Math.random() usage.
 // ============================================================================
 
@@ -25,6 +26,24 @@ export interface CollectItemResult {
   collected: boolean;
   assembledCube: boolean;
   kind: CollectibleKind;
+}
+
+export interface WorldCollectibleTally {
+  rooms: number;
+  directGoldenCubes: number;
+  rewardGoldenCubes: number;
+  cubeShards: number;
+  assembledGoldenCubes: number;
+  totalGoldenCubes: number;
+  directAntiCubes: number;
+  rewardAntiCubes: number;
+  gameWideCodeAntiCubes: number;
+  totalAntiCubes: number;
+  artifacts: ArtifactId[];
+  heartCubes: number;
+  owls: string[];
+  warpGates: string[];
+  skeletonKeys: number;
 }
 
 export function getTotalCubes(inventory: InventoryState): number {
@@ -198,6 +217,13 @@ const REWARD_PRODUCER_TYPES = new Set<string>([
   'CodeMachine',
   'TuningFork',
   'HeartAltar',
+  'ValveWheel',
+  'PivotPillar',
+  'DestructibleWall',
+  'Tombstone',
+  'Lantern',
+  'Telescope',
+  'ClockHand',
 ]);
 
 export function getRoomCompletionProgress(
@@ -239,4 +265,90 @@ export function syncRoomCompletion(state: SimState, level: LevelDef): boolean {
     state.inventory.completedRooms.push(level.id);
   }
   return completed;
+}
+
+/**
+ * Deterministic collectible economy auditor across the entire MapTree.
+ * Counts direct pickups, deduplicated puzzle/chest rewards, 8-bit shard assemblies,
+ * and the 2 global code Anti-Cubes (AchievementCode + MapCode).
+ */
+export function tallyWorldCollectibles(levels: readonly LevelDef[]): WorldCollectibleTally {
+  const directGoldenIds = new Set<string>();
+  const rewardGoldenIds = new Set<string>();
+  const cubeShardIds = new Set<string>();
+  const directAntiIds = new Set<string>();
+  const rewardAntiIds = new Set<string>();
+  const artifactSet = new Set<ArtifactId>();
+  const heartCubeIds = new Set<string>();
+  const owlSet = new Set<string>();
+  const warpGates: string[] = [];
+  const keyIds = new Set<string>();
+
+  for (const level of levels) {
+    if (level.hasWarpGate) {
+      warpGates.push(level.id);
+    }
+
+    for (const ent of level.entities) {
+      if (ent.type === 'GoldenCube') {
+        directGoldenIds.add(ent.id);
+      } else if (ent.type === 'CubeShard') {
+        cubeShardIds.add(ent.id);
+      } else if (ent.type === 'AntiCube') {
+        directAntiIds.add(ent.id);
+      } else if (ent.type === 'HeartCube') {
+        heartCubeIds.add(ent.id);
+      } else if (ent.type === 'SkeletonKey') {
+        keyIds.add(ent.id);
+      } else if (ent.type === 'Artifact' && ent.artifactId) {
+        artifactSet.add(ent.artifactId);
+      } else if (ent.type === 'Owl' && ent.owlId) {
+        owlSet.add(ent.owlId);
+      } else if (REWARD_PRODUCER_TYPES.has(ent.type) && ent.rewardId && ent.rewardKind) {
+        switch (ent.rewardKind) {
+          case 'GoldenCube':
+            rewardGoldenIds.add(ent.rewardId);
+            break;
+          case 'AntiCube':
+            rewardAntiIds.add(ent.rewardId);
+            break;
+          case 'CubeShard':
+            cubeShardIds.add(ent.rewardId);
+            break;
+          case 'HeartCube':
+            heartCubeIds.add(ent.rewardId);
+            break;
+          case 'SkeletonKey':
+            keyIds.add(ent.rewardId);
+            break;
+          case 'Artifact':
+            if (ent.artifactId) artifactSet.add(ent.artifactId);
+            break;
+        }
+      }
+    }
+  }
+
+  const bitsPerCube = FEZ_CONSTANTS.COLLECTIBLE_TARGETS.cubeBitsPerCube;
+  const cubeShards = cubeShardIds.size;
+  const assembledGoldenCubes = Math.floor(cubeShards / bitsPerCube);
+  const gameWideCodeAntiCubes = 2; // AchievementCode + MapCode
+
+  return {
+    rooms: levels.length,
+    directGoldenCubes: directGoldenIds.size,
+    rewardGoldenCubes: rewardGoldenIds.size,
+    cubeShards,
+    assembledGoldenCubes,
+    totalGoldenCubes: directGoldenIds.size + rewardGoldenIds.size + assembledGoldenCubes,
+    directAntiCubes: directAntiIds.size,
+    rewardAntiCubes: rewardAntiIds.size,
+    gameWideCodeAntiCubes,
+    totalAntiCubes: directAntiIds.size + rewardAntiIds.size + gameWideCodeAntiCubes,
+    artifacts: Array.from(artifactSet),
+    heartCubes: heartCubeIds.size,
+    owls: Array.from(owlSet),
+    warpGates,
+    skeletonKeys: keyIds.size,
+  };
 }

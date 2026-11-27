@@ -1,11 +1,13 @@
 // ============================================================================
 // krunked FEZ — WorldProvider & Orthographic 2.5D Spatial Map
-// Implements WorldProvider from src/contracts/interfaces.ts.
+// Implements WorldProvider from src/contracts/interfaces.ts for the full
+// 24-room, 6-biome MapTree and every Wave 1 + Wave 2 FEZ puzzle archetype.
 // ZERO DOM, Three.js, Audio, or Math.random() usage.
 // ============================================================================
 
 import {
   FEZ_CONSTANTS,
+  VIEWPOINT_ORDER,
   type AABB3,
   type CodeInput,
   type InputFrame,
@@ -22,7 +24,7 @@ import {
   type Vec3,
   type WorldProvider,
 } from '../contracts/index.ts';
-import { ALL_TRILE_DEFS, getTrileDef } from '../data/triles.ts';
+import { ALL_TRILE_DEFS, TRILE_ID, getTrileDef } from '../data/triles.ts';
 import { ALL_LEVELS, getLevel, hasLevel } from '../data/levels/index.ts';
 import {
   collectItem,
@@ -34,9 +36,19 @@ import {
   type CollectibleKind,
 } from './progression.ts';
 import {
+  activateCryptLantern,
+  alignClockHand,
+  detonateBomb,
+  isSpinBlockSolidAtTick,
   processCodeInput,
   registerBellHit,
+  rotatePivotPillar,
+  rotateTombstone,
   setDotMessage,
+  spawnRewardEntity,
+  tryUnlockOwlSanctuary,
+  turnValveWheel,
+  updateDynamicPuzzles,
   updateWeightSwitches,
 } from './puzzles.ts';
 
@@ -105,22 +117,152 @@ function isNear3D(a: Vec3, b: Vec3, maxHoriz: number, maxVert: number): boolean 
   return dx * dx + dz * dz <= maxHoriz * maxHoriz && dy <= maxVert;
 }
 
+function pivotAngleDir(angle: number): { dx: number; dz: number } {
+  const step = ((Math.round(angle) % 4) + 4) % 4;
+  switch (step) {
+    case 0:
+      return { dx: 1, dz: 0 };
+    case 1:
+      return { dx: 0, dz: 1 };
+    case 2:
+      return { dx: -1, dz: 0 };
+    default:
+      return { dx: 0, dz: -1 };
+  }
+}
+
 export function buildSpatialMap(
   level: LevelDef,
-  _pivotAngles?: Readonly<Record<string, number>>,
+  pivotAngles?: Readonly<Record<string, number>>,
   runtimeEntities?: readonly RuntimeEntity[],
 ): TrileSpatialMap {
-  // Collect coordinates of inactive destructible/crumbled blocks if any exist
+  // Collect coordinates of inactive destructible/crumbled/ghost SpinBlock tiles
   const disabledKeys = new Set<string>();
+  const dynamicTriles: TrileInstance[] = [];
+
   if (runtimeEntities) {
     for (const ent of runtimeEntities) {
-      if (
-        !ent.active &&
-        (ent.type === 'DestructibleWall' || ent.type === 'CrumbleBlock')
-      ) {
-        disabledKeys.add(
-          `${normZero(Math.round(ent.pos.x))},${normZero(Math.floor(ent.pos.y))},${normZero(Math.round(ent.pos.z))}`,
-        );
+      const ex = normZero(Math.round(ent.pos.x));
+      const ey = normZero(Math.floor(ent.pos.y));
+      const ez = normZero(Math.round(ent.pos.z));
+      const key = `${ex},${ey},${ez}`;
+
+      if (ent.type === 'DestructibleWall') {
+        if (!ent.active || ent.stateValue > 0) {
+          disabledKeys.add(key);
+        } else {
+          dynamicTriles.push({
+            x: ex,
+            y: ey,
+            z: ez,
+            trileId: TRILE_ID.MINE_DESTRUCTIBLE,
+            phi: 0,
+          });
+        }
+      } else if (ent.type === 'CrumbleBlock') {
+        if (!ent.active) {
+          disabledKeys.add(key);
+        } else {
+          dynamicTriles.push({
+            x: ex,
+            y: ey,
+            z: ez,
+            trileId: level.biome === 'lava' ? TRILE_ID.LAVA_CRUMBLE : TRILE_ID.MINE_CRUMBLE,
+            phi: 0,
+          });
+        }
+      } else if (ent.type === 'SpinBlock') {
+        if (!ent.active || ent.stateValue === 0) {
+          disabledKeys.add(key);
+        } else {
+          dynamicTriles.push({
+            x: ex,
+            y: ey,
+            z: ez,
+            trileId: level.trileSet === 'clock' ? TRILE_ID.CLOCK_SPIN : TRILE_ID.INDUSTRIAL_SPIN,
+            phi: 0,
+          });
+        }
+      } else if (ent.type === 'GeyserPlatform' && ent.active) {
+        const gy = normZero(Math.round(ent.pos.y));
+        dynamicTriles.push({
+          x: ex,
+          y: gy,
+          z: ez,
+          trileId: TRILE_ID.SEWER_GRATE,
+          phi: 0,
+        });
+      } else if (ent.type === 'PivotPillar' && ent.pivotGroupId) {
+        const angle = pivotAngles?.[ent.pivotGroupId] ?? ent.stateValue ?? 0;
+        const { dx, dz } = pivotAngleDir(angle);
+        const armTrile =
+          level.biome === 'industrial' ? TRILE_ID.INDUSTRIAL_CATWALK : TRILE_ID.BRIDGE_TOP;
+        for (let step = 1; step <= 3; step += 1) {
+          dynamicTriles.push({
+            x: normZero(ex + dx * step),
+            y: normZero(ey - 1),
+            z: normZero(ez + dz * step),
+            trileId: armTrile,
+            phi: 0,
+          });
+        }
+      }
+    }
+  } else {
+    // Fallback when called statically without runtimeEntities (e.g. map audit / tests)
+    for (const ent of level.entities) {
+      const ex = normZero(Math.round(ent.x));
+      const ey = normZero(Math.floor(ent.y));
+      const ez = normZero(Math.round(ent.z));
+
+      if (ent.type === 'DestructibleWall') {
+        dynamicTriles.push({
+          x: ex,
+          y: ey,
+          z: ez,
+          trileId: TRILE_ID.MINE_DESTRUCTIBLE,
+          phi: 0,
+        });
+      } else if (ent.type === 'CrumbleBlock') {
+        dynamicTriles.push({
+          x: ex,
+          y: ey,
+          z: ez,
+          trileId: level.biome === 'lava' ? TRILE_ID.LAVA_CRUMBLE : TRILE_ID.MINE_CRUMBLE,
+          phi: 0,
+        });
+      } else if (ent.type === 'SpinBlock') {
+        if (isSpinBlockSolidAtTick(0, ent.phaseOffset ?? 0)) {
+          dynamicTriles.push({
+            x: ex,
+            y: ey,
+            z: ez,
+            trileId: level.trileSet === 'clock' ? TRILE_ID.CLOCK_SPIN : TRILE_ID.INDUSTRIAL_SPIN,
+            phi: 0,
+          });
+        }
+      } else if (ent.type === 'GeyserPlatform') {
+        dynamicTriles.push({
+          x: ex,
+          y: normZero(Math.round(ent.y)),
+          z: ez,
+          trileId: TRILE_ID.SEWER_GRATE,
+          phi: 0,
+        });
+      } else if (ent.type === 'PivotPillar' && ent.pivotGroupId) {
+        const angle = pivotAngles?.[ent.pivotGroupId] ?? 0;
+        const { dx, dz } = pivotAngleDir(angle);
+        const armTrile =
+          level.biome === 'industrial' ? TRILE_ID.INDUSTRIAL_CATWALK : TRILE_ID.BRIDGE_TOP;
+        for (let step = 1; step <= 3; step += 1) {
+          dynamicTriles.push({
+            x: normZero(ex + dx * step),
+            y: normZero(ey - 1),
+            z: normZero(ez + dz * step),
+            trileId: armTrile,
+            phi: 0,
+          });
+        }
       }
     }
   }
@@ -142,16 +284,16 @@ export function buildSpatialMap(
   let maxY = Number.NEGATIVE_INFINITY;
   let maxZ = Number.NEGATIVE_INFINITY;
 
-  const viewpoints: readonly OrthoViewpoint[] = ['Front', 'Right', 'Back', 'Left'];
+  const viewpoints: readonly OrthoViewpoint[] = VIEWPOINT_ORDER;
 
-  for (const instance of level.triles) {
+  const insertTrile = (instance: TrileInstance): void => {
     const ix = normZero(Math.round(instance.x));
     const iy = normZero(Math.floor(instance.y));
     const iz = normZero(Math.round(instance.z));
     const key = `${ix},${iy},${iz}`;
 
-    if (disabledKeys.has(key)) {
-      continue;
+    if (disabledKeys.has(key) || exactMap.has(key)) {
+      return;
     }
 
     const def = getTrileDef(instance.trileId);
@@ -176,6 +318,13 @@ export function buildSpatialMap(
       }
       list.push({ instance, def, depth });
     }
+  };
+
+  for (const instance of level.triles) {
+    insertTrile(instance);
+  }
+  for (const dyn of dynamicTriles) {
+    insertTrile(dyn);
   }
 
   // Sort every column strictly front-to-back (descending depth: closest to camera first)
@@ -242,6 +391,54 @@ export function createInitialEntities(
       placement.rewardId !== undefined &&
       inventory.collectedIds.includes(placement.rewardId);
 
+    let face: OrthoViewpoint = placement.face ?? level.spawnViewpoint;
+    let active = !alreadyCollected;
+    let opened = puzzleSolved || chestOpened;
+    let stateValue = puzzleSolved || chestOpened ? 1 : 0;
+
+    if (placement.type === 'SpinBlock') {
+      active = true;
+      stateValue = isSpinBlockSolidAtTick(0, placement.phaseOffset ?? 0) ? 1 : 0;
+    } else if (placement.type === 'CrumbleBlock') {
+      active = true;
+      stateValue = 0;
+    } else if (placement.type === 'DestructibleWall') {
+      active = !puzzleSolved;
+      opened = puzzleSolved;
+      stateValue = puzzleSolved ? 1 : 0;
+    } else if (placement.type === 'PivotPillar' && placement.pivotGroupId) {
+      const angle = ((puzzleState.pivotAngles[placement.pivotGroupId] ?? 0) % 4 + 4) % 4;
+      face = VIEWPOINT_ORDER[angle] ?? 'Front';
+      stateValue = angle;
+    } else if (placement.type === 'Tombstone') {
+      const savedFace = puzzleState.tombstoneFaces[placement.id];
+      if (savedFace) {
+        face = savedFace;
+      }
+      stateValue = Math.max(0, VIEWPOINT_ORDER.indexOf(face));
+    } else if (placement.type === 'Lantern' && placement.puzzleId === 'crypt_lantern_maze') {
+      const step = Math.round(placement.phaseOffset ?? 0);
+      const lit = puzzleSolved || (step > 0 && puzzleState.cryptProgress >= step);
+      opened = lit;
+      stateValue = lit ? 1 : 0;
+    } else if (placement.type === 'ClockHand') {
+      const kind = placement.clockHandKind ?? 'second';
+      const solved = puzzleState.clockHandsSolved[kind] || puzzleSolved;
+      opened = solved;
+      stateValue = solved ? 1 : 0;
+    } else if (placement.type === 'ValveWheel') {
+      const offset = puzzleState.sewerWaterOffset;
+      stateValue = offset === 0 ? 0 : offset <= -4.9 ? 2 : 1;
+    } else if (placement.type === 'HeartAltar') {
+      stateValue = puzzleState.heartAltarLit;
+      opened = puzzleState.heartAltarLit >= 3 || puzzleSolved;
+    } else if (placement.type === 'LockedDoor') {
+      const unlocked = puzzleState.unlockedDoors.includes(placement.id);
+      active = !unlocked;
+      opened = unlocked;
+      stateValue = unlocked ? 1 : 0;
+    }
+
     const runtime: RuntimeEntity = {
       id: placement.id,
       type: placement.type,
@@ -249,14 +446,14 @@ export function createInitialEntities(
       prevPos: { x: placement.x, y: placement.y, z: placement.z },
       vel: { x: 0, y: 0, z: 0 },
       homePos: { x: placement.x, y: placement.y, z: placement.z },
-      face: placement.face ?? level.spawnViewpoint,
-      active: !alreadyCollected,
+      face,
+      active,
       collected: alreadyCollected,
-      opened: puzzleSolved || chestOpened,
+      opened,
       carried: false,
       grounded: true,
       timer: 0,
-      stateValue: puzzleSolved || chestOpened ? 1 : 0,
+      stateValue,
       puzzleId: placement.puzzleId,
       rewardId: placement.rewardId,
       rewardKind: placement.rewardKind,
@@ -317,7 +514,7 @@ function updateThrownCrates(state: SimState, level: LevelDef): void {
 
   for (const ent of state.entities) {
     if (!ent.active || ent.carried) continue;
-    if (ent.type !== 'PickupCrate' && ent.type !== 'HeavyCrate') continue;
+    if (ent.type !== 'PickupCrate' && ent.type !== 'HeavyCrate' && ent.type !== 'Bomb') continue;
     if (ent.grounded && ent.vel.x === 0 && ent.vel.y === 0 && ent.vel.z === 0) {
       continue;
     }
@@ -368,11 +565,15 @@ function updateThrownCrates(state: SimState, level: LevelDef): void {
     }
 
     if (nextY < -8) {
-      // Crate fell into void -> respawn cleanly at homePos so puzzle is never softlocked!
+      // Crate/Bomb fell into void -> respawn cleanly at homePos so puzzle is never softlocked!
       ent.pos = { ...ent.homePos };
       ent.prevPos = { ...ent.homePos };
       ent.vel = { x: 0, y: 0, z: 0 };
       ent.grounded = true;
+      if (ent.type === 'Bomb') {
+        ent.stateValue = 0;
+        ent.timer = 0;
+      }
     } else {
       ent.pos.y = nextY;
       ent.grounded = false;
@@ -459,13 +660,14 @@ export function createWorldProvider(): WorldProvider {
         }
       }
 
-      // 4. Sync carried crate position & entity timers
+      // 4. Sync carried crate/bomb position & entity timers
       for (const ent of state.entities) {
         ent.prevPos.x = ent.pos.x;
         ent.prevPos.y = ent.pos.y;
         ent.prevPos.z = ent.pos.z;
 
-        if (ent.timer > 0) {
+        // CrumbleBlock manages its own exact integer tick countdown
+        if (ent.type !== 'CrumbleBlock' && ent.timer > 0) {
           ent.timer = Math.max(0, ent.timer - dt);
         }
 
@@ -479,10 +681,13 @@ export function createWorldProvider(): WorldProvider {
         }
       }
 
-      // 5. Airborne thrown/dropped crate gravity & ground landing
+      // 5. Airborne thrown/dropped crate & bomb gravity & ground landing
       updateThrownCrates(state, level);
 
-      // 6. Collectible pickup proximity check
+      // 6. Dynamic Wave 2 puzzles (SpinBlock, CrumbleBlock, Geyser, Bomb, BlackHole, Lightning, Owl Sanctuary)
+      updateDynamicPuzzles(state, level);
+
+      // 7. Collectible pickup proximity check
       const playerCenter: Vec3 = {
         x: state.player.pos.x,
         y: state.player.pos.y + FEZ_CONSTANTS.PLAYER_BASE_SIZE.y * 0.5,
@@ -517,7 +722,7 @@ export function createWorldProvider(): WorldProvider {
         }
       }
 
-      // 7. WeightSwitch pressure detection
+      // 8. WeightSwitch pressure detection
       updateWeightSwitches(state);
 
       if (collectedAny) {
@@ -544,7 +749,7 @@ export function createWorldProvider(): WorldProvider {
         return true;
       }
 
-      // 1. Throw or set down currently carried crate
+      // 1. Throw or set down currently carried crate / bomb
       if (state.player.carryingEntityId) {
         const carried = state.entities.find(
           (e) => e.id === state.player.carryingEntityId,
@@ -577,6 +782,11 @@ export function createWorldProvider(): WorldProvider {
             carried.vel.z = dirZ * FEZ_CONSTANTS.THROW_STRENGTH;
           }
 
+          if (carried.type === 'Bomb') {
+            carried.stateValue = 1; // armed fuse
+            carried.timer = 0.75;
+          }
+
           state.player.action = 'Throw';
           state.player.actionTimer = 0.22;
           state.events.push({
@@ -590,7 +800,7 @@ export function createWorldProvider(): WorldProvider {
 
       const pPos = state.player.pos;
 
-      // 2. Doors (enter linked room)
+      // 2. Doors (enter linked room, unlocking LockedDoor with SkeletonKey or Cube count)
       if (state.player.doorCooldown <= 0) {
         for (const door of level.doors) {
           const doorPos: Vec3 = { x: door.x, y: door.y, z: door.z };
@@ -608,6 +818,7 @@ export function createWorldProvider(): WorldProvider {
             } else if (door.requiredCubes === undefined && state.inventory.keys > 0) {
               state.inventory.keys -= 1;
               state.puzzleState.unlockedDoors.push(door.id);
+              markHudCollect(state, 'DOOR UNLOCKED!');
             } else {
               state.events.push({
                 type: 'door_locked',
@@ -630,6 +841,32 @@ export function createWorldProvider(): WorldProvider {
           state.player.actionTimer = 0.35;
           return provider.transitionToRoom(state, door.targetRoom, door.targetDoorId);
         }
+      }
+
+      // 2b. Standalone LockedDoor entity (consumes 1 SkeletonKey)
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'LockedDoor') continue;
+        if (!isNear3D(pPos, ent.pos, 1.5, 1.5)) continue;
+
+        if (state.inventory.keys > 0) {
+          state.inventory.keys -= 1;
+          if (!state.puzzleState.unlockedDoors.includes(ent.id)) {
+            state.puzzleState.unlockedDoors.push(ent.id);
+          }
+          ent.opened = true;
+          ent.active = false;
+          ent.stateValue = 1;
+          markHudCollect(state, 'LOCKED DOOR OPENED!');
+          setDotMessage(state, 'Click! Your Skeleton Key unlocked the sealed door!', 3.5);
+        } else {
+          state.events.push({
+            type: 'door_locked',
+            pos: { ...ent.pos },
+            needsKey: true,
+          });
+          setDotMessage(state, 'This sealed door needs a Skeleton Key.', 3.2);
+        }
+        return true;
       }
 
       // 3. Fez Awakening Pedestal
@@ -705,7 +942,242 @@ export function createWorldProvider(): WorldProvider {
         return true;
       }
 
-      // 6. Warp Gate Monolith
+      // 6. ValveWheel (Sewer water level toggle)
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'ValveWheel') continue;
+        if (!isNear3D(pPos, ent.pos, 1.7, 1.6)) continue;
+
+        state.player.action = 'TurnValve';
+        state.player.actionTimer = 0.4;
+        turnValveWheel(state, ent);
+        syncRoomCompletion(state, level);
+        return true;
+      }
+
+      // 7. PivotPillar (90-degree architectural pivot)
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'PivotPillar') continue;
+        if (!isNear3D(pPos, ent.pos, 1.7, 1.6)) continue;
+
+        state.player.action = 'PushPivot';
+        state.player.actionTimer = 0.4;
+        rotatePivotPillar(state, ent);
+        syncRoomCompletion(state, level);
+        return true;
+      }
+
+      // 8. Tombstone (Mausoleum alignment puzzle)
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'Tombstone') continue;
+        if (!isNear3D(pPos, ent.pos, 1.6, 1.6)) continue;
+
+        state.player.action = 'PushPivot';
+        state.player.actionTimer = 0.35;
+        rotateTombstone(state, ent);
+        syncRoomCompletion(state, level);
+        return true;
+      }
+
+      // 9. Crypt Lantern Maze sequence
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'Lantern' || !ent.puzzleId) continue;
+        if (!isNear3D(pPos, ent.pos, 1.6, 1.6)) continue;
+
+        activateCryptLantern(state, ent);
+        syncRoomCompletion(state, level);
+        return true;
+      }
+
+      // 10. ClockHand (4-hand Clock Tower puzzle)
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'ClockHand') continue;
+        if (!isNear3D(pPos, ent.pos, 1.8, 1.8)) continue;
+
+        state.player.action = 'HitBell';
+        state.player.actionTimer = 0.35;
+        alignClockHand(state, ent);
+        syncRoomCompletion(state, level);
+        return true;
+      }
+
+      // 11. Observatory Telescope
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'Telescope') continue;
+        if (!isNear3D(pPos, ent.pos, 1.7, 1.6)) continue;
+
+        const from = state.screen;
+        state.screen = 'telescope';
+        state.player.action = 'Telescope';
+        state.player.actionTimer = 0.4;
+        state.events.push({ type: 'screen_change', from, to: 'telescope' });
+        setDotMessage(
+          state,
+          'Peer through the lens! Watch the binary star blink: RT LT LT RT RT LT.',
+          4.2,
+        );
+        return true;
+      }
+
+      // 12. TuningFork & CodeMachine (Ancient Zu resonance / glyph hints)
+      for (const ent of state.entities) {
+        if (!ent.active) continue;
+        if (ent.type !== 'TuningFork' && ent.type !== 'CodeMachine') continue;
+        if (!isNear3D(pPos, ent.pos, 1.8, 1.7)) continue;
+
+        if (ent.type === 'TuningFork') {
+          const puzzleId = ent.puzzleId ?? `tuningfork_${ent.id}`;
+          state.player.action = 'HitBell';
+          state.player.actionTimer = 0.35;
+          ent.timer = 0.6;
+          state.events.push({
+            type: 'bell_hit',
+            face: state.viewpoint,
+            hitsOnFace: 1,
+            pos: { ...ent.pos },
+          });
+          if (!state.puzzleState.solvedPuzzles.includes(puzzleId)) {
+            state.puzzleState.solvedPuzzles.push(puzzleId);
+            ent.opened = true;
+            ent.stateValue = 1;
+            const rewardId = ent.rewardId ?? `anticube_${puzzleId}`;
+            const rewardKind = (ent.rewardKind ?? 'AntiCube') as CollectibleKind;
+            const rewardPos: Vec3 = {
+              x: ent.pos.x,
+              y: ent.pos.y + 0.6,
+              z: ent.pos.z,
+            };
+            spawnRewardEntity(state, rewardId, rewardKind, rewardPos, { puzzleId });
+            state.events.push({
+              type: 'puzzle_solved',
+              puzzleId,
+              pos: rewardPos,
+              label: 'TUNING FORK RESONANCE!',
+            });
+            markHudCollect(state, 'ANTI-CUBE SUMMONED!');
+            setDotMessage(
+              state,
+              'The Zu tuning fork hums in perfect harmony! An Anti-Cube materialized!',
+              4.2,
+            );
+            syncRoomCompletion(state, level);
+          } else {
+            setDotMessage(state, 'The tuning fork hums softly in pure resonance.', 3.0);
+          }
+          return true;
+        }
+
+        // CodeMachine displays its engraved clue sequence
+        const lines = ent.dialogue
+          ? [...ent.dialogue]
+          : ['Enter the ancient glyph sequence to summon the Anti-Cube.'];
+        state.puzzleState.activeSpeech = {
+          speaker: 'CODE MACHINE',
+          lines,
+          lineIndex: 0,
+          timer: 4.2,
+        };
+        setDotMessage(state, lines[0] ?? 'Enter the ancient glyph sequence.', 4.0);
+        return true;
+      }
+
+      // 13. Owl Sanctuary Shrine (TetrominoObelisk with puzzleId === 'owl_sanctuary')
+      for (const ent of state.entities) {
+        if (!ent.active || ent.puzzleId !== 'owl_sanctuary') continue;
+        if (!isNear3D(pPos, ent.pos, 2.0, 1.8)) continue;
+
+        if (!tryUnlockOwlSanctuary(state)) {
+          setDotMessage(
+            state,
+            `The Owl Sanctuary awaits all 4 Ancient Owls (${state.inventory.owls.length}/4 found).`,
+            4.0,
+          );
+        }
+        syncRoomCompletion(state, level);
+        return true;
+      }
+
+      // 14. HeartAltar (Temple of Love in memory_core)
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'HeartAltar') continue;
+        if (!isNear3D(pPos, ent.pos, 2.2, 2.0)) continue;
+
+        const litCount = Math.min(3, Math.max(state.puzzleState.heartAltarLit, state.inventory.heartCubes));
+        state.puzzleState.heartAltarLit = litCount;
+        ent.stateValue = litCount;
+
+        if (state.inventory.heartCubes >= 3) {
+          state.puzzleState.heartAltarLit = 3;
+          ent.stateValue = 3;
+          ent.opened = true;
+          const puzzleId = ent.puzzleId ?? 'temple_of_love_heart_altar';
+          if (!state.puzzleState.solvedPuzzles.includes(puzzleId)) {
+            state.puzzleState.solvedPuzzles.push(puzzleId);
+            state.events.push({
+              type: 'puzzle_solved',
+              puzzleId,
+              pos: { ...ent.pos },
+              label: 'TEMPLE OF LOVE AWAKENED!',
+            });
+            markHudCollect(state, 'TEMPLE OF LOVE AWAKENED!');
+          }
+          setDotMessage(
+            state,
+            'All 3 Heart Cubes shine above the Temple of Love!',
+            4.5,
+          );
+        } else {
+          setDotMessage(
+            state,
+            `Heart Altar resonance: ${litCount}/3 Heart Cubes found.`,
+            3.6,
+          );
+        }
+        return true;
+      }
+
+      // 15. Stargate (32-Cube & 64-Cube Cosmic Endings in memory_core)
+      for (const ent of state.entities) {
+        if (!ent.active || ent.type !== 'Stargate') continue;
+        if (!isNear3D(pPos, ent.pos, 2.3, 2.2)) continue;
+
+        const total = getTotalCubes(state.inventory);
+        if (total >= 64) {
+          state.inventory.ngPlusUnlocked = true;
+          state.inventory.ending64Seen = true;
+          const from = state.screen;
+          state.screen = 'ending_64';
+          state.endingTimer = 0;
+          state.player.action = 'Victory';
+          state.events.push({ type: 'ending_trigger', kind: '64' });
+          state.events.push({ type: 'screen_change', from, to: 'ending_64' });
+          markHudCollect(state, '64-CUBE TRANSCENDENCE!');
+        } else if (total >= 32) {
+          state.inventory.ngPlusUnlocked = true;
+          state.inventory.ending32Seen = true;
+          const from = state.screen;
+          state.screen = 'ending_32';
+          state.endingTimer = 0;
+          state.player.action = 'Victory';
+          state.events.push({ type: 'ending_trigger', kind: '32' });
+          state.events.push({ type: 'screen_change', from, to: 'ending_32' });
+          markHudCollect(state, '32-CUBE AWAKENING!');
+        } else {
+          state.events.push({
+            type: 'door_locked',
+            pos: { ...ent.pos },
+            requiredCubes: 32,
+            needsKey: false,
+          });
+          setDotMessage(
+            state,
+            `The Stargate requires 32 Cubes (or 64 for true transcendence). You have ${total}.`,
+            4.0,
+          );
+        }
+        return true;
+      }
+
+      // 16. Warp Gate Monolith
       for (const ent of state.entities) {
         if (!ent.active || ent.type !== 'WarpGate') continue;
         if (!isNear3D(pPos, ent.pos, 1.8, 1.8)) continue;
@@ -723,7 +1195,7 @@ export function createWorldProvider(): WorldProvider {
         return true;
       }
 
-      // 7. Owls, Villagers, and Signposts
+      // 17. Owls, Villagers, and Signposts
       for (const ent of state.entities) {
         if (!ent.active) continue;
         if (ent.type !== 'Villager' && ent.type !== 'Signpost' && ent.type !== 'Owl') {
@@ -735,6 +1207,7 @@ export function createWorldProvider(): WorldProvider {
           recordOwlFound(state, ent.owlId, ent.pos);
           ent.collected = true;
           ent.active = false;
+          syncRoomCompletion(state, level);
         }
 
         const speaker =
@@ -758,11 +1231,28 @@ export function createWorldProvider(): WorldProvider {
         return true;
       }
 
-      // 8. Pick up Crate (PickupCrate / HeavyCrate)
+      // 18. Pick up Crate / HeavyCrate / Bomb (or detonate Bomb directly if placed beside DestructibleWall)
       for (const ent of state.entities) {
         if (!ent.active || ent.carried) continue;
-        if (ent.type !== 'PickupCrate' && ent.type !== 'HeavyCrate') continue;
+        if (ent.type !== 'PickupCrate' && ent.type !== 'HeavyCrate' && ent.type !== 'Bomb') {
+          continue;
+        }
         if (!isNear3D(pPos, ent.pos, 1.45, 1.3)) continue;
+
+        if (ent.type === 'Bomb') {
+          // If bomb is already placed beside an intact DestructibleWall and player holds down, ignite directly
+          const nearWall = state.entities.some(
+            (w) =>
+              w.type === 'DestructibleWall' &&
+              w.active &&
+              isNear3D(ent.pos, w.pos, 2.5, 2.0),
+          );
+          if (nearWall && input.moveY < -0.5) {
+            detonateBomb(state, ent);
+            syncRoomCompletion(state, level);
+            return true;
+          }
+        }
 
         ent.carried = true;
         ent.grounded = false;
@@ -863,6 +1353,7 @@ export function createWorldProvider(): WorldProvider {
       state.puzzleState.activeSpeech = null;
       state.puzzleState.codeBuffer = [];
       state.puzzleState.codeTimeout = 0;
+      state.puzzleState.lightningFlash = 0;
 
       state.entities = createInitialEntities(
         targetLevel,
