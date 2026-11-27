@@ -1,0 +1,31 @@
+{
+  "name": "krunked-fez",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "krunked FEZ — 2.5D perspective-rotation pixel-art diorama puzzle-platformer by Krunked Foundry",
+  "scripts": {
+    "extract": "tsx tools/extract-assets.ts",
+    "oracle": "tsx tools/oracle-dump.ts",
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "play": "vite --host 127.0.0.1 --port 5173",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify:assets": "tsx scripts/verify/verify-assets.ts",
+    "verify:sim": "tsx scripts/verify/verify-sim.ts",
+    "verify": "npm run verify:assets && npm run test && npm run verify:sim",
+    "build": "vite build",
+    "export:dna": "tsx export-dna.ts"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/three": "^0.172.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5",
+    "vitest": "^3.0.4"
+  }
+}
