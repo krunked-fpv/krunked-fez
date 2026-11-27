@@ -3,6 +3,7 @@
 // ============================================================================
 
 import { GameApp } from './app/GameApp.ts';
+import { AssetPackManager } from './assets/AssetPackManager.ts';
 
 function boot(): void {
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement | null;
@@ -14,13 +15,23 @@ function boot(): void {
     throw new Error('krunked FEZ: Missing #game-canvas or #ui-root in DOM.');
   }
 
+  const packManager = new AssetPackManager();
   const app = new GameApp({
     canvas,
     uiRoot,
     touchRoot,
     debugRoot,
+    assetPackProvider: packManager,
   });
   app.start();
+
+  // Asynchronously restore persisted IndexedDB custom pack OR probe local Vite /fez-assets/
+  void (async () => {
+    const restored = await packManager.restoreFromStorage();
+    if (!restored) {
+      await packManager.probeLocalDevAssets('/fez-assets');
+    }
+  })();
 }
 
 if (document.readyState === 'loading') {
