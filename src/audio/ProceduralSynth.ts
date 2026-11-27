@@ -1,10 +1,12 @@
 // ============================================================================
 // krunked FEZ — Disasterpeace-Inspired Procedural Web Audio Polysynth & SFX
 // Warm stereo-detuned triangle/saw/pulse voices, warm LPF, stereo chorus +
-// algorithmic feedback shimmer delay, polyphony guard, and per-SFX cooldowns.
+// algorithmic feedback shimmer delay, full Wave 2 puzzle SFX library,
+// strict polyphony cap, and per-SFX micro-cooldowns.
 // ============================================================================
 
 import type {
+  ArtifactId,
   CodeInput,
   LiquidType,
   OrthoViewpoint,
@@ -41,6 +43,39 @@ export const ASSEMBLE_CHORD: readonly number[] = [
   2093.0, // C7
 ] as const;
 
+/**
+ * Luminous major-9th crystalline arpeggio chord for Heart Cube collection.
+ */
+export const HEART_CHORD: readonly number[] = [
+  523.25, // C5
+  659.25, // E5
+  783.99, // G5
+  987.77, // B5
+  1174.66, // D6 (maj9 shimmer)
+  1567.98, // G6
+  1975.53, // B6
+] as const;
+
+/**
+ * Grand ascending hexahedron cosmic fanfare chord for 32/64-Cube endings.
+ */
+export const ENDING_FANFARE_CHORD: readonly number[] = [
+  130.81, // C3
+  196.0, // G3
+  261.63, // C4
+  329.63, // E4
+  392.0, // G4
+  493.88, // B4
+  587.33, // D5
+  739.99, // F#5 (Lydian hexahedron brilliance)
+  1046.5, // C6
+] as const;
+
+/**
+ * Haunting two-note woody Owl hoot pitches (G5 -> E5).
+ */
+export const OWL_HOOT_NOTES: readonly [number, number] = [783.99, 659.25] as const;
+
 const ANTICUBE_CHORD: readonly number[] = [
   440.0, // A4
   523.25, // C5
@@ -49,6 +84,13 @@ const ANTICUBE_CHORD: readonly number[] = [
   987.77, // B5
   1318.51, // E6
 ] as const;
+
+const ARTIFACT_CHIME_ROOTS: Readonly<Record<ArtifactId, readonly number[]>> = {
+  tome: [369.99, 554.37, 622.25, 830.61, 1108.73], // F#4 ancient quartal/Lydian shimmer
+  writing_cube: [392.0, 587.33, 659.25, 880.0, 1174.66], // G4 Zu rune harmonics
+  counting_cube: [440.0, 659.25, 739.99, 987.77, 1318.51], // A4 crystalline math partials
+  skull: [329.63, 493.88, 587.33, 783.99, 987.77], // E4 solemn tomb chime
+};
 
 const CODE_INPUT_FREQS: Readonly<Record<CodeInput, number>> = {
   None: 440.0,
@@ -68,20 +110,47 @@ const BELL_FACE_BASE_HZ: Readonly<Record<OrthoViewpoint, number>> = {
   Left: 392.0,
 };
 
-const SFX_COOLDOWNS_SEC: Readonly<Record<string, number>> = {
-  footstep: 0.055,
-  climb_step: 0.065,
-  land: 0.055,
+export const SFX_COOLDOWNS_SEC: Readonly<Record<SimEvent['type'], number>> = {
   rotate_start: 0.07,
   rotate_complete: 0.06,
+  jump: 0.045,
+  land: 0.055,
+  footstep: 0.055,
+  grab_ledge: 0.06,
+  pull_up: 0.07,
+  climb_step: 0.065,
+  lift_crate: 0.08,
+  throw_crate: 0.08,
+  collect_bit: 0.035,
+  collect_cube: 0.18,
+  collect_anticube: 0.18,
+  collect_key: 0.09,
+  collect_artifact: 0.2,
+  collect_heart: 0.2,
+  find_owl: 0.25,
+  open_chest: 0.15,
   code_input: 0.035,
-  dot_speak: 0.05,
-  splash: 0.08,
+  puzzle_solved: 0.2,
   bell_hit: 0.09,
+  valve_turn: 0.14,
+  pivot_turn: 0.16,
+  bomb_explode: 0.14,
+  bouncer_launch: 0.09,
+  door_enter: 0.12,
+  door_locked: 0.12,
+  splash: 0.08,
+  suffer: 0.15,
+  freefall_start: 0.2,
+  respawn: 0.18,
+  fez_awaken: 0.4,
+  dot_speak: 0.05,
+  jetpack_unlock: 0.3,
+  ending_trigger: 0.5,
   screen_change: 0.04,
+  lightning_strike: 0.25,
 };
 
-const MAX_ACTIVE_VOICES = 24;
+export const MAX_ACTIVE_VOICES = 24;
 
 export interface PolysynthVoiceOptions {
   freq: number;
@@ -204,9 +273,13 @@ export class ProceduralSynth {
     this.noiseBuffer = this.createNoiseBuffer();
   }
 
+  public getActiveVoiceCount(): number {
+    return this.activeVoices;
+  }
+
   private createNoiseBuffer(): AudioBuffer {
     const sampleRate = this.ctx.sampleRate || 44100;
-    const length = Math.max(1024, Math.floor(sampleRate * 1.2));
+    const length = Math.max(1024, Math.floor(sampleRate * 1.4));
     const buffer = this.ctx.createBuffer(1, length, sampleRate);
     const data = buffer.getChannelData(0);
     // Deterministic seeded noise (pink-tinted white noise)
@@ -225,12 +298,12 @@ export class ProceduralSynth {
     return buffer;
   }
 
-  private canTrigger(key: string): boolean {
+  private canTrigger(key: SimEvent['type']): boolean {
     if (this.disposed) return false;
-    const cooldown = SFX_COOLDOWNS_SEC[key] ?? 0.02;
+    const cooldown = SFX_COOLDOWNS_SEC[key] ?? 0.03;
     const now = this.ctx.currentTime;
     const prev = this.lastTriggerTime.get(key) ?? -10;
-    if (now - prev < cooldown) {
+    if (now >= prev && now - prev < cooldown) {
       return false;
     }
     this.lastTriggerTime.set(key, now);
@@ -247,6 +320,16 @@ export class ProceduralSynth {
 
   private releaseVoice(): void {
     this.activeVoices = Math.max(0, this.activeVoices - 1);
+  }
+
+  /**
+   * Gentle polyphony headroom attenuation so dense cascades stay lush & clean.
+   */
+  private headroomScale(): number {
+    if (this.activeVoices <= 10) {
+      return 1.0;
+    }
+    return Math.max(0.55, 1.0 - (this.activeVoices - 10) * 0.032);
   }
 
   private createPanner(pan: number): StereoPannerNode | null {
@@ -267,12 +350,13 @@ export class ProceduralSynth {
       return;
     }
     const ctx = this.ctx;
-    const start = ctx.currentTime + (opts.delaySec ?? 0);
+    const start = ctx.currentTime + Math.max(0, opts.delaySec ?? 0);
     const attack = Math.max(0.004, opts.attack ?? 0.012);
     const decay = Math.max(0.01, opts.decay ?? 0.1);
     const hold = Math.max(0, opts.hold ?? 0.04);
     const release = Math.max(0.02, opts.release ?? 0.16);
-    const peakGain = Math.max(0.001, Math.min(0.45, opts.gain ?? 0.16));
+    const rawGain = Math.max(0.001, Math.min(0.42, opts.gain ?? 0.16));
+    const peakGain = Math.max(0.001, rawGain * this.headroomScale());
     const sustainLevel = Math.max(0.0005, peakGain * (opts.sustain ?? 0.55));
     const totalDur = attack + decay + hold + release;
     const stopAt = start + totalDur + 0.03;
@@ -280,7 +364,8 @@ export class ProceduralSynth {
     const oscA = ctx.createOscillator();
     const oscB = ctx.createOscillator();
     oscA.type = opts.wave ?? 'triangle';
-    oscB.type = opts.secondWave ?? (opts.wave === 'sawtooth' ? 'triangle' : opts.wave ?? 'triangle');
+    oscB.type =
+      opts.secondWave ?? (opts.wave === 'sawtooth' ? 'triangle' : opts.wave ?? 'triangle');
 
     const detune = opts.detuneCents ?? 6.5;
     oscA.detune.setValueAtTime(-detune, start);
@@ -290,8 +375,9 @@ export class ProceduralSynth {
     oscA.frequency.setValueAtTime(f0, start);
     oscB.frequency.setValueAtTime(f0, start);
     if (opts.endFreq !== undefined && opts.endFreq > 20) {
-      oscA.frequency.exponentialRampToValueAtTime(opts.endFreq, start + Math.max(0.02, attack + decay + hold));
-      oscB.frequency.exponentialRampToValueAtTime(opts.endFreq, start + Math.max(0.02, attack + decay + hold));
+      const glideEnd = start + Math.max(0.02, attack + decay + hold);
+      oscA.frequency.exponentialRampToValueAtTime(opts.endFreq, glideEnd);
+      oscB.frequency.exponentialRampToValueAtTime(opts.endFreq, glideEnd);
     }
 
     const filter = ctx.createBiquadFilter();
@@ -300,7 +386,10 @@ export class ProceduralSynth {
     const fHz = Math.max(120, opts.filterHz ?? 2600);
     filter.frequency.setValueAtTime(fHz, start);
     if (opts.filterEndHz !== undefined) {
-      filter.frequency.exponentialRampToValueAtTime(Math.max(120, opts.filterEndHz), start + totalDur);
+      filter.frequency.exponentialRampToValueAtTime(
+        Math.max(120, opts.filterEndHz),
+        start + totalDur,
+      );
     }
 
     const env = ctx.createGain();
@@ -326,12 +415,13 @@ export class ProceduralSynth {
     const finalOut: AudioNode = panner ? (env.connect(panner), panner) : env;
     finalOut.connect(this.dryBus);
 
+    let sendNode: GainNode | null = null;
     const shimmerAmt = opts.shimmerSend ?? 0.25;
     if (shimmerAmt > 0.01) {
-      const send = ctx.createGain();
-      send.gain.value = Math.min(1, shimmerAmt);
-      finalOut.connect(send);
-      send.connect(this.shimmerSend);
+      sendNode = ctx.createGain();
+      sendNode.gain.value = Math.min(1, shimmerAmt);
+      finalOut.connect(sendNode);
+      sendNode.connect(this.shimmerSend);
     }
 
     oscA.onended = () => {
@@ -341,6 +431,7 @@ export class ProceduralSynth {
       filter.disconnect();
       env.disconnect();
       panner?.disconnect();
+      sendNode?.disconnect();
     };
 
     oscA.start(start);
@@ -356,6 +447,7 @@ export class ProceduralSynth {
     freqStart: number;
     freqEnd?: number;
     q?: number;
+    attackSec?: number;
     panStart?: number;
     panEnd?: number;
     shimmerSend?: number;
@@ -365,7 +457,7 @@ export class ProceduralSynth {
       return;
     }
     const ctx = this.ctx;
-    const start = ctx.currentTime + (opts.delaySec ?? 0);
+    const start = ctx.currentTime + Math.max(0, opts.delaySec ?? 0);
     const dur = Math.max(0.025, opts.duration);
     const stopAt = start + dur + 0.02;
 
@@ -381,9 +473,10 @@ export class ProceduralSynth {
     }
 
     const env = ctx.createGain();
-    const peak = Math.max(0.001, Math.min(0.4, opts.gain));
+    const peak = Math.max(0.001, Math.min(0.38, opts.gain) * this.headroomScale());
+    const attack = Math.max(0.003, Math.min(dur * 0.35, opts.attackSec ?? Math.min(0.015, dur * 0.2)));
     env.gain.setValueAtTime(0.0001, start);
-    env.gain.linearRampToValueAtTime(peak, start + Math.min(0.015, dur * 0.2));
+    env.gain.linearRampToValueAtTime(peak, start + attack);
     env.gain.exponentialRampToValueAtTime(0.0001, start + dur);
     env.gain.linearRampToValueAtTime(0, stopAt);
 
@@ -398,11 +491,12 @@ export class ProceduralSynth {
     const out: AudioNode = panner ? (env.connect(panner), panner) : env;
     out.connect(this.dryBus);
 
+    let sendNode: GainNode | null = null;
     if ((opts.shimmerSend ?? 0) > 0.01) {
-      const send = ctx.createGain();
-      send.gain.value = opts.shimmerSend ?? 0;
-      out.connect(send);
-      send.connect(this.shimmerSend);
+      sendNode = ctx.createGain();
+      sendNode.gain.value = Math.min(1, opts.shimmerSend ?? 0);
+      out.connect(sendNode);
+      sendNode.connect(this.shimmerSend);
     }
 
     src.onended = () => {
@@ -411,6 +505,7 @@ export class ProceduralSynth {
       filter.disconnect();
       env.disconnect();
       panner?.disconnect();
+      sendNode?.disconnect();
     };
 
     src.start(start);
@@ -442,7 +537,7 @@ export class ProceduralSynth {
       modGain.gain.exponentialRampToValueAtTime(8, now + 0.55);
 
       env.gain.setValueAtTime(0.0001, now);
-      env.gain.linearRampToValueAtTime(0.22, now + 0.006);
+      env.gain.linearRampToValueAtTime(0.22 * this.headroomScale(), now + 0.006);
       env.gain.exponentialRampToValueAtTime(0.0001, now + 1.8);
       env.gain.linearRampToValueAtTime(0, now + 1.84);
 
@@ -462,6 +557,7 @@ export class ProceduralSynth {
         mod.disconnect();
         modGain.disconnect();
         env.disconnect();
+        send.disconnect();
       };
 
       carrier.start(now);
@@ -615,7 +711,7 @@ export class ProceduralSynth {
         wave: triumphant ? 'triangle' : 'sawtooth',
         secondWave: 'sine',
         detuneCents: 7,
-        gain: 0.115,
+        gain: 0.11,
         attack: 0.012,
         decay: 0.22,
         sustain: 0.42,
@@ -634,7 +730,7 @@ export class ProceduralSynth {
       wave: 'triangle',
       secondWave: 'sawtooth',
       detuneCents: 5,
-      gain: 0.14,
+      gain: 0.135,
       attack: 0.06,
       decay: 0.4,
       sustain: 0.5,
@@ -670,6 +766,553 @@ export class ProceduralSynth {
         release: 0.09,
         filterHz: 1800,
         shimmerSend: 0.3,
+      });
+    }
+  }
+
+  private playValveTurn(newWaterOffset: number): void {
+    // 1. Metallic creak (two staggered resonant friction tones)
+    const creakBase = newWaterOffset < 0 ? 350 : 390;
+    this.playVoice({
+      freq: creakBase,
+      endFreq: creakBase * 1.38,
+      wave: 'sawtooth',
+      secondWave: 'square',
+      detuneCents: 16,
+      gain: 0.085,
+      attack: 0.015,
+      decay: 0.11,
+      sustain: 0.22,
+      hold: 0.05,
+      release: 0.12,
+      filterHz: 1650,
+      filterEndHz: 920,
+      filterQ: 4.5,
+      pan: -0.22,
+      shimmerSend: 0.28,
+    });
+    this.playVoice({
+      freq: creakBase * 1.72,
+      endFreq: creakBase * 1.45,
+      wave: 'square',
+      secondWave: 'triangle',
+      detuneCents: 13,
+      gain: 0.068,
+      attack: 0.012,
+      decay: 0.1,
+      sustain: 0.15,
+      hold: 0.03,
+      release: 0.14,
+      filterHz: 2100,
+      filterEndHz: 1100,
+      filterQ: 4.0,
+      pan: 0.18,
+      shimmerSend: 0.34,
+      delaySec: 0.095,
+    });
+
+    // 2. Hydraulic water rush sweep
+    const draining = newWaterOffset < 0;
+    this.playNoiseBurst({
+      duration: 0.56,
+      gain: 0.15,
+      filterType: 'bandpass',
+      freqStart: draining ? 1450 : 420,
+      freqEnd: draining ? 380 : 1520,
+      q: 1.7,
+      attackSec: 0.06,
+      panStart: -0.35,
+      panEnd: 0.35,
+      shimmerSend: 0.52,
+      delaySec: 0.08,
+    });
+    // Low hydraulic pressure thrum
+    this.playVoice({
+      freq: draining ? 112 : 84,
+      endFreq: draining ? 68 : 122,
+      wave: 'triangle',
+      secondWave: 'sine',
+      detuneCents: 5,
+      gain: 0.12,
+      attack: 0.04,
+      decay: 0.2,
+      sustain: 0.35,
+      hold: 0.12,
+      release: 0.26,
+      filterHz: 420,
+      shimmerSend: 0.26,
+      delaySec: 0.06,
+    });
+  }
+
+  private playPivotTurn(angleSteps: number): void {
+    // 1. Deep resonant stone monolith rotation grind
+    const stepShift = 1 + ((angleSteps % 4 + 4) % 4) * 0.04;
+    this.playVoice({
+      freq: 66 * stepShift,
+      endFreq: 54 * stepShift,
+      wave: 'sawtooth',
+      secondWave: 'triangle',
+      detuneCents: 14,
+      gain: 0.16,
+      attack: 0.035,
+      decay: 0.2,
+      sustain: 0.42,
+      hold: 0.16,
+      release: 0.28,
+      filterHz: 340,
+      filterEndHz: 210,
+      filterQ: 2.2,
+      shimmerSend: 0.24,
+    });
+
+    // 2. Stone-on-stone abrasive rotation scrape
+    this.playNoiseBurst({
+      duration: 0.42,
+      gain: 0.135,
+      filterType: 'bandpass',
+      freqStart: 540,
+      freqEnd: 240,
+      q: 2.5,
+      attackSec: 0.03,
+      panStart: -0.25,
+      panEnd: 0.25,
+      shimmerSend: 0.28,
+    });
+
+    // 3. Heavy stone detent lock-in thud
+    this.playVoice({
+      freq: 142,
+      endFreq: 58,
+      wave: 'triangle',
+      secondWave: 'sine',
+      detuneCents: 4,
+      gain: 0.14,
+      attack: 0.005,
+      decay: 0.09,
+      sustain: 0.12,
+      hold: 0.01,
+      release: 0.12,
+      filterHz: 480,
+      shimmerSend: 0.22,
+      delaySec: 0.28,
+    });
+  }
+
+  private playBombExplode(): void {
+    // 1. Punchy retro low-end sub boom
+    this.playVoice({
+      freq: 142,
+      endFreq: 28,
+      wave: 'triangle',
+      secondWave: 'sine',
+      detuneCents: 4,
+      gain: 0.25,
+      attack: 0.004,
+      decay: 0.24,
+      sustain: 0.12,
+      hold: 0.02,
+      release: 0.26,
+      filterHz: 380,
+      filterEndHz: 120,
+      shimmerSend: 0.14,
+    });
+
+    // 2. Retro square/saw blast punch body
+    this.playVoice({
+      freq: 98,
+      endFreq: 38,
+      wave: 'sawtooth',
+      secondWave: 'square',
+      detuneCents: 18,
+      gain: 0.14,
+      attack: 0.004,
+      decay: 0.16,
+      sustain: 0.1,
+      hold: 0.01,
+      release: 0.18,
+      filterHz: 1150,
+      filterEndHz: 180,
+      filterQ: 1.5,
+      shimmerSend: 0.18,
+    });
+
+    // 3. Main explosion roar + staggered filtered crackle decay
+    this.playNoiseBurst({
+      duration: 0.54,
+      gain: 0.21,
+      filterType: 'lowpass',
+      freqStart: 1900,
+      freqEnd: 140,
+      q: 1.0,
+      attackSec: 0.004,
+      shimmerSend: 0.25,
+    });
+    this.playNoiseBurst({
+      duration: 0.24,
+      gain: 0.11,
+      filterType: 'bandpass',
+      freqStart: 2900,
+      freqEnd: 920,
+      q: 2.3,
+      panStart: -0.4,
+      panEnd: 0.35,
+      shimmerSend: 0.2,
+      delaySec: 0.075,
+    });
+    this.playNoiseBurst({
+      duration: 0.2,
+      gain: 0.085,
+      filterType: 'bandpass',
+      freqStart: 2400,
+      freqEnd: 780,
+      q: 2.6,
+      panStart: 0.38,
+      panEnd: -0.28,
+      shimmerSend: 0.24,
+      delaySec: 0.17,
+    });
+  }
+
+  private playLightningStrike(intensity: number): void {
+    const scale = Math.max(0.45, Math.min(1.2, intensity || 0.85));
+
+    // 1. Sharp high-voltage electric crack
+    this.playNoiseBurst({
+      duration: 0.09,
+      gain: 0.21 * scale,
+      filterType: 'highpass',
+      freqStart: 3800,
+      freqEnd: 1100,
+      q: 0.9,
+      attackSec: 0.003,
+      panStart: -0.3,
+      panEnd: 0.3,
+      shimmerSend: 0.3,
+    });
+    this.playVoice({
+      freq: 1850,
+      endFreq: 210,
+      wave: 'sawtooth',
+      secondWave: 'square',
+      detuneCents: 22,
+      gain: 0.11 * scale,
+      attack: 0.003,
+      decay: 0.038,
+      sustain: 0.05,
+      hold: 0,
+      release: 0.045,
+      filterHz: 4800,
+      filterEndHz: 520,
+      shimmerSend: 0.28,
+    });
+
+    // 2. Secondary branch crackle
+    this.playNoiseBurst({
+      duration: 0.16,
+      gain: 0.14 * scale,
+      filterType: 'bandpass',
+      freqStart: 2200,
+      freqEnd: 640,
+      q: 1.5,
+      panStart: 0.35,
+      panEnd: -0.25,
+      shimmerSend: 0.38,
+      delaySec: 0.055,
+    });
+
+    // 3. Rolling low-pass thunder tail
+    this.playNoiseBurst({
+      duration: 1.15,
+      gain: Math.min(0.24, 0.19 * scale),
+      filterType: 'lowpass',
+      freqStart: 640,
+      freqEnd: 92,
+      q: 1.2,
+      attackSec: 0.05,
+      panStart: -0.45,
+      panEnd: 0.45,
+      shimmerSend: 0.52,
+      delaySec: 0.06,
+    });
+    this.playVoice({
+      freq: 74,
+      endFreq: 32,
+      wave: 'triangle',
+      secondWave: 'sawtooth',
+      detuneCents: 10,
+      gain: 0.14 * scale,
+      attack: 0.06,
+      decay: 0.42,
+      sustain: 0.25,
+      hold: 0.18,
+      release: 0.5,
+      filterHz: 190,
+      filterEndHz: 120,
+      shimmerSend: 0.32,
+      delaySec: 0.07,
+    });
+  }
+
+  private playOwlHoot(): void {
+    const [g5, e5] = OWL_HOOT_NOTES; // G5 (783.99 Hz) -> E5 (659.25 Hz)
+
+    // Soft breathy woody onset puff
+    this.playNoiseBurst({
+      duration: 0.055,
+      gain: 0.042,
+      filterType: 'bandpass',
+      freqStart: 1550,
+      freqEnd: 1100,
+      q: 3.2,
+      shimmerSend: 0.45,
+    });
+
+    // Note 1: G5 haunting woody hoot
+    this.playVoice({
+      freq: g5,
+      endFreq: g5 * 0.985,
+      wave: 'sine',
+      secondWave: 'triangle',
+      detuneCents: 4,
+      gain: 0.13,
+      attack: 0.028,
+      decay: 0.11,
+      sustain: 0.42,
+      hold: 0.07,
+      release: 0.28,
+      filterHz: 1450,
+      filterQ: 1.8,
+      pan: -0.18,
+      shimmerSend: 0.78,
+    });
+
+    // Note 2: E5 sustained haunting descending hoot with shimmering stereo echo
+    this.playVoice({
+      freq: e5,
+      endFreq: e5 * 0.982,
+      wave: 'sine',
+      secondWave: 'triangle',
+      detuneCents: 5,
+      gain: 0.125,
+      attack: 0.032,
+      decay: 0.16,
+      sustain: 0.38,
+      hold: 0.11,
+      release: 0.48,
+      filterHz: 1320,
+      filterQ: 1.9,
+      pan: 0.2,
+      shimmerSend: 0.86,
+      delaySec: 0.24,
+    });
+  }
+
+  private playCollectHeart(): void {
+    // Luminous major-9th crystalline arpeggio chord
+    for (let i = 0; i < HEART_CHORD.length; i += 1) {
+      const freq = HEART_CHORD[i];
+      const pan = -0.55 + (i / Math.max(1, HEART_CHORD.length - 1)) * 1.1;
+      this.playVoice({
+        freq,
+        wave: 'sine',
+        secondWave: 'triangle',
+        detuneCents: 5.5,
+        gain: 0.105,
+        attack: 0.012,
+        decay: 0.24,
+        sustain: 0.42,
+        hold: 0.14,
+        release: 0.78,
+        filterHz: 5200,
+        filterEndHz: 2400,
+        pan,
+        shimmerSend: 0.88,
+        delaySec: i * 0.068,
+      });
+    }
+    // Warm crystalline C4/G4 heart resonance foundation
+    this.playVoice({
+      freq: 261.63,
+      wave: 'triangle',
+      secondWave: 'sine',
+      detuneCents: 6,
+      gain: 0.11,
+      attack: 0.05,
+      decay: 0.35,
+      sustain: 0.45,
+      hold: 0.28,
+      release: 0.88,
+      filterHz: 1400,
+      shimmerSend: 0.72,
+    });
+  }
+
+  private playCollectArtifact(artifactId: ArtifactId): void {
+    // Mysterious ancient synth chime tailored subtly per relic
+    const notes = ARTIFACT_CHIME_ROOTS[artifactId] ?? ARTIFACT_CHIME_ROOTS.tome;
+    for (let i = 0; i < notes.length; i += 1) {
+      const freq = notes[i];
+      const pan = (i % 2 === 0 ? -1 : 1) * (0.2 + i * 0.09);
+      this.playVoice({
+        freq,
+        endFreq: freq * 1.004,
+        wave: i === 0 ? 'sawtooth' : 'triangle',
+        secondWave: 'sine',
+        detuneCents: 9,
+        gain: 0.1,
+        attack: 0.022,
+        decay: 0.26,
+        sustain: 0.36,
+        hold: 0.16,
+        release: 0.85,
+        filterHz: 3200 - i * 180,
+        filterEndHz: 1200,
+        filterQ: 2.0,
+        pan,
+        shimmerSend: 0.84,
+        delaySec: i * 0.095,
+      });
+    }
+    // Deep mysterious ancient sub-fifth hum
+    this.playVoice({
+      freq: notes[0] * 0.5,
+      wave: 'triangle',
+      secondWave: 'sawtooth',
+      detuneCents: 7,
+      gain: 0.115,
+      attack: 0.07,
+      decay: 0.4,
+      sustain: 0.42,
+      hold: 0.25,
+      release: 0.9,
+      filterHz: 780,
+      shimmerSend: 0.65,
+    });
+  }
+
+  private playEndingFanfare(kind: '32' | '64'): void {
+    // Grand ascending hexahedron cosmic fanfare chord
+    const notes =
+      kind === '64'
+        ? [...ENDING_FANFARE_CHORD, 1479.98, 1567.98] // Extra F#6 + G6 cosmic crown for 64-Cube ending
+        : ENDING_FANFARE_CHORD;
+
+    for (let i = 0; i < notes.length; i += 1) {
+      const freq = notes[i];
+      const spread = (i / Math.max(1, notes.length - 1)) * 2 - 1;
+      const isLow = i < 3;
+      this.playVoice({
+        freq,
+        wave: isLow ? 'sawtooth' : 'triangle',
+        secondWave: 'sine',
+        detuneCents: isLow ? 7 : 9.5,
+        gain: isLow ? 0.095 : 0.09,
+        attack: isLow ? 0.09 : 0.04,
+        decay: 0.38,
+        sustain: 0.54,
+        hold: 0.45,
+        release: 1.35,
+        filterHz: isLow ? 1200 : 4800,
+        filterEndHz: isLow ? 650 : 2200,
+        pan: spread * 0.68,
+        shimmerSend: 0.9,
+        delaySec: i * 0.085,
+      });
+    }
+  }
+
+  private playJetpackUnlock(): void {
+    // 1. Rising retro synth power-up sweep
+    this.playVoice({
+      freq: 196.0, // G3 -> G6 soaring retro sweep
+      endFreq: 1567.98,
+      wave: 'square',
+      secondWave: 'sawtooth',
+      detuneCents: 8,
+      gain: 0.115,
+      attack: 0.015,
+      decay: 0.28,
+      sustain: 0.45,
+      hold: 0.16,
+      release: 0.28,
+      filterHz: 720,
+      filterEndHz: 5200,
+      filterQ: 2.3,
+      pan: -0.25,
+      endPan: 0.25,
+      shimmerSend: 0.56,
+    });
+
+    // 2. Rapid ascending 4-note retro turbo chime
+    const arp = [392.0, 523.25, 659.25, 1046.5];
+    for (let i = 0; i < arp.length; i += 1) {
+      this.playVoice({
+        freq: arp[i],
+        wave: 'triangle',
+        secondWave: 'square',
+        detuneCents: 5,
+        gain: 0.095,
+        attack: 0.005,
+        decay: 0.09,
+        sustain: 0.25,
+        hold: 0.04,
+        release: 0.26,
+        filterHz: 4200,
+        pan: -0.3 + i * 0.2,
+        shimmerSend: 0.65,
+        delaySec: 0.08 + i * 0.055,
+      });
+    }
+
+    // 3. Jet thruster ignition whoosh
+    this.playNoiseBurst({
+      duration: 0.36,
+      gain: 0.1,
+      filterType: 'bandpass',
+      freqStart: 540,
+      freqEnd: 2900,
+      q: 1.7,
+      attackSec: 0.04,
+      shimmerSend: 0.42,
+      delaySec: 0.04,
+    });
+  }
+
+  private playDoorLocked(): void {
+    // Muted woody double-thud
+    const knocks: readonly [number, number, number][] = [
+      [168, 92, 0],
+      [142, 78, 0.105],
+    ];
+    for (let i = 0; i < knocks.length; i += 1) {
+      const [fStart, fEnd, delaySec] = knocks[i];
+      this.playVoice({
+        freq: fStart,
+        endFreq: fEnd,
+        wave: 'triangle',
+        secondWave: 'sine',
+        detuneCents: 3,
+        gain: 0.13,
+        attack: 0.004,
+        decay: 0.045,
+        sustain: 0.08,
+        hold: 0,
+        release: 0.045,
+        filterHz: 520,
+        filterQ: 2.0,
+        shimmerSend: 0.06,
+        delaySec,
+      });
+      this.playNoiseBurst({
+        duration: 0.032,
+        gain: 0.07,
+        filterType: 'bandpass',
+        freqStart: 860 - i * 110,
+        freqEnd: 380,
+        q: 2.4,
+        shimmerSend: 0.04,
+        delaySec,
       });
     }
   }
@@ -936,54 +1579,15 @@ export class ProceduralSynth {
         break;
 
       case 'collect_artifact':
+        this.playCollectArtifact(event.artifactId);
+        break;
+
       case 'collect_heart':
-        [392.0, 493.88, 587.33, 739.99, 987.77].forEach((freq, i) => {
-          this.playVoice({
-            freq,
-            wave: 'triangle',
-            secondWave: 'sawtooth',
-            detuneCents: 8,
-            gain: 0.105,
-            attack: 0.02,
-            decay: 0.24,
-            sustain: 0.4,
-            hold: 0.16,
-            release: 0.75,
-            filterHz: 3200,
-            shimmerSend: 0.75,
-            delaySec: i * 0.07,
-          });
-        });
+        this.playCollectHeart();
         break;
 
       case 'find_owl':
-        this.playVoice({
-          freq: 493.88,
-          endFreq: 440.0,
-          wave: 'sine',
-          gain: 0.11,
-          attack: 0.03,
-          decay: 0.12,
-          sustain: 0.3,
-          hold: 0.06,
-          release: 0.25,
-          filterHz: 1600,
-          shimmerSend: 0.55,
-        });
-        this.playVoice({
-          freq: 392.0,
-          endFreq: 369.99,
-          wave: 'sine',
-          gain: 0.1,
-          attack: 0.03,
-          decay: 0.15,
-          sustain: 0.25,
-          hold: 0.08,
-          release: 0.35,
-          filterHz: 1400,
-          shimmerSend: 0.6,
-          delaySec: 0.22,
-        });
+        this.playOwlHoot();
         break;
 
       case 'open_chest':
@@ -1089,22 +1693,7 @@ export class ProceduralSynth {
       }
 
       case 'door_locked':
-        [150, 125].forEach((freq, i) => {
-          this.playVoice({
-            freq,
-            wave: 'square',
-            secondWave: 'triangle',
-            gain: 0.09,
-            attack: 0.004,
-            decay: 0.05,
-            sustain: 0.1,
-            hold: 0.01,
-            release: 0.05,
-            filterHz: 620,
-            shimmerSend: 0.08,
-            delaySec: i * 0.09,
-          });
-        });
+        this.playDoorLocked();
         break;
 
       case 'splash':
@@ -1209,47 +1798,15 @@ export class ProceduralSynth {
         break;
 
       case 'valve_turn':
+        this.playValveTurn(event.newWaterOffset);
+        break;
+
       case 'pivot_turn':
-        this.playVoice({
-          freq: 92,
-          endFreq: 118,
-          wave: 'sawtooth',
-          secondWave: 'triangle',
-          detuneCents: 10,
-          gain: 0.13,
-          attack: 0.03,
-          decay: 0.18,
-          sustain: 0.35,
-          hold: 0.12,
-          release: 0.24,
-          filterHz: 480,
-          shimmerSend: 0.2,
-        });
+        this.playPivotTurn(event.angleSteps);
         break;
 
       case 'bomb_explode':
-        this.playNoiseBurst({
-          duration: 0.48,
-          gain: 0.22,
-          filterType: 'lowpass',
-          freqStart: 1400,
-          freqEnd: 140,
-          q: 0.9,
-          shimmerSend: 0.22,
-        });
-        this.playVoice({
-          freq: 115,
-          endFreq: 34,
-          wave: 'triangle',
-          gain: 0.22,
-          attack: 0.005,
-          decay: 0.28,
-          sustain: 0.1,
-          hold: 0,
-          release: 0.24,
-          filterHz: 420,
-          shimmerSend: 0.12,
-        });
+        this.playBombExplode();
         break;
 
       case 'bouncer_launch':
@@ -1271,20 +1828,15 @@ export class ProceduralSynth {
         break;
 
       case 'jetpack_unlock':
+        this.playJetpackUnlock();
+        break;
+
       case 'ending_trigger':
-        this.playAssembleChord(true);
+        this.playEndingFanfare(event.kind);
         break;
 
       case 'lightning_strike':
-        this.playNoiseBurst({
-          duration: 0.65,
-          gain: Math.min(0.24, 0.12 + event.intensity * 0.12),
-          filterType: 'lowpass',
-          freqStart: 950,
-          freqEnd: 140,
-          q: 0.7,
-          shimmerSend: 0.35,
-        });
+        this.playLightningStrike(event.intensity);
         break;
 
       case 'screen_change':
@@ -1301,6 +1853,11 @@ export class ProceduralSynth {
           shimmerSend: 0.2,
         });
         break;
+
+      default: {
+        const _exhaustive: never = event;
+        void _exhaustive;
+      }
     }
   }
 
