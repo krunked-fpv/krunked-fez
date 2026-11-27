@@ -2,7 +2,8 @@
 // krunked FEZ — Merged Per-Room Trixel & Stylized Voxel ArtObject Mesh Builder
 // Runs ONLY on loadLevel() — culls interior shared solid faces, computes
 // 4-neighbor vertex AO, maps exact tile UVs into ProceduralTrixelAtlas,
-// and builds rich stylized voxel architecture, doorways, and background planes.
+// supports Wave 2 PivotPillar groups & DestructibleWall shattering, and builds
+// rich stylized voxel architecture, doorways, and background planes.
 // Zero per-frame geometry/material/texture allocations!
 // ============================================================================
 
@@ -13,6 +14,7 @@ import type {
   DoorLink,
   LevelDef,
   OrthoViewpoint,
+  RuntimeEntity,
   TrileDef,
   TrileInstance,
 } from '../contracts/index.ts';
@@ -28,8 +30,19 @@ export interface LanternGlowPoint {
 
 export interface AnimatedArtPart {
   mesh: THREE.Object3D;
-  kind: 'windmill_blades' | 'warp_ring' | 'orrery_ring' | 'clock_hand' | 'bell_swing';
+  kind:
+    | 'windmill_blades'
+    | 'windmill_gear'
+    | 'warp_ring'
+    | 'stargate_ring'
+    | 'orrery_ring'
+    | 'clock_hand'
+    | 'bell_swing'
+    | 'pivot_art';
   speed: number;
+  pivotGroupId?: string;
+  baseYaw?: number;
+  clockHandKind?: 'second' | 'minute' | 'hour' | 'day';
 }
 
 export interface BuiltLevelVisuals {
@@ -223,8 +236,12 @@ class MeshAccumulator {
 // Convention (#6/#7): Trile (x, y, z) occupies [x-0.5, x+0.5] x [y, y+1] x [z-0.5, z+0.5]
 // ============================================================================
 
+function normZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
 function trileKey(x: number, y: number, z: number): string {
-  return `${x},${y},${z}`;
+  return `${normZero(x)},${normZero(y)},${normZero(z)}`;
 }
 
 function isFullOccluder(def: TrileDef): boolean {
@@ -274,17 +291,72 @@ export function buildTrileRoomGeometry(
   triles: readonly TrileInstance[],
   getTrileDef: (id: number) => TrileDef,
   atlas: TrixelAtlasBundle,
+  entities?: readonly RuntimeEntity[],
 ): THREE.BufferGeometry {
+  const shatteredKeys = new Set<string>();
+  const intactDestructibleKeys = new Set<string>();
+  const dynamicBlockKeys = new Set<string>();
+
+  if (entities) {
+    for (let i = 0; i < entities.length; i++) {
+      const e = entities[i];
+      const ex = Math.round(e.pos.x);
+      const ey = Math.floor(e.pos.y);
+      const ez = Math.round(e.pos.z);
+      const key = trileKey(ex, ey, ez);
+
+      if (e.type === 'DestructibleWall') {
+        if (!e.active || e.stateValue > 0) {
+          shatteredKeys.add(key);
+          const hx = Math.round(e.homePos.x);
+          const hy = Math.floor(e.homePos.y);
+          const hz = Math.round(e.homePos.z);
+          shatteredKeys.add(trileKey(hx, hy, hz));
+        } else {
+          intactDestructibleKeys.add(key);
+        }
+      } else if (e.type === 'SpinBlock' || e.type === 'CrumbleBlock') {
+        // Dynamic entity renderer handles SpinBlock solid/ghost & CrumbleBlock shake/vanish
+        dynamicBlockKeys.add(key);
+        const hx = Math.round(e.homePos.x);
+        const hy = Math.floor(e.homePos.y);
+        const hz = Math.round(e.homePos.z);
+        dynamicBlockKeys.add(trileKey(hx, hy, hz));
+      }
+    }
+  }
+
   const occSet = new Set<string>();
   const resolved: Array<{ inst: TrileInstance; def: TrileDef; full: boolean }> = [];
 
   for (let i = 0; i < triles.length; i++) {
     const inst = triles[i];
     const def = getTrileDef(inst.trileId);
+    const key = trileKey(inst.x, inst.y, inst.z);
+
+    // Vanish DestructibleWall triles cleanly when shattered (stateValue > 0 or !active)
+    if (shatteredKeys.has(key)) {
+      continue;
+    }
+    if (
+      def.actorType === 'DestructibleWall' &&
+      !intactDestructibleKeys.has(key) &&
+      shatteredKeys.has(trileKey(inst.x, inst.y - 1, inst.z))
+    ) {
+      continue;
+    }
+    // Let dynamic SpinBlock / CrumbleBlock 3D actors replace matching static triles without z-fighting
+    if (
+      (def.actorType === 'SpinBlock' || def.actorType === 'CrumbleBlock') &&
+      dynamicBlockKeys.has(key)
+    ) {
+      continue;
+    }
+
     const full = isFullOccluder(def);
     resolved.push({ inst, def, full });
     if (full) {
-      occSet.add(trileKey(inst.x, inst.y, inst.z));
+      occSet.add(key);
     }
   }
 
@@ -449,14 +521,49 @@ export function buildTrileRoomGeometry(
 // STYLIZED VOXEL ART OBJECTS & DOOR FRAMES BUILDER (Single Merged Mesh)
 // ============================================================================
 
+function buildToothedGearGroup(
+  radius: number,
+  thickness: number,
+  teethCount: number,
+  bodyColor: number,
+  rimColor: number,
+  disposables: Array<{ dispose(): void }>,
+): THREE.Group {
+  const gear = new THREE.Group();
+  const bodyMat = new THREE.MeshBasicMaterial({ color: bodyColor });
+  const rimMat = new THREE.MeshBasicMaterial({ color: rimColor });
+
+  const discGeo = new THREE.CylinderGeometry(radius * 0.78, radius * 0.78, thickness, 12);
+  discGeo.rotateX(Math.PI * 0.5);
+  const hubGeo = new THREE.CylinderGeometry(radius * 0.28, radius * 0.28, thickness * 1.35, 8);
+  hubGeo.rotateX(Math.PI * 0.5);
+  const toothGeo = new THREE.BoxGeometry(radius * 0.24, radius * 0.34, thickness * 0.92);
+
+  gear.add(new THREE.Mesh(discGeo, bodyMat), new THREE.Mesh(hubGeo, rimMat));
+
+  for (let t = 0; t < teethCount; t++) {
+    const a = (t / teethCount) * Math.PI * 2;
+    const tooth = new THREE.Mesh(toothGeo, rimMat);
+    tooth.position.set(Math.cos(a) * radius * 0.88, Math.sin(a) * radius * 0.88, 0);
+    tooth.rotation.z = a - Math.PI * 0.5;
+    gear.add(tooth);
+  }
+
+  disposables.push(bodyMat, rimMat, discGeo, hubGeo, toothGeo);
+  return gear;
+}
+
 function appendArtObject(
   acc: MeshAccumulator,
   obj: ArtObjectDef,
   atlas: TrixelAtlasBundle,
   glows: LanternGlowPoint[],
   animatedParts: AnimatedArtPart[],
-  root: THREE.Group,
+  parentGroup: THREE.Group,
   disposables: Array<{ dispose(): void }>,
+  worldOffsetX = 0,
+  worldOffsetY = 0,
+  worldOffsetZ = 0,
 ): void {
   const { x, y, z, sx, sy, sz } = obj;
   const yaw = obj.yaw ?? 0;
@@ -480,6 +587,15 @@ function appendArtObject(
     em = 0,
   ): void => {
     acc.pushBox(x + dx0, y + dy0, z + dz0, x + dx1, y + dy1, z + dz1, top, side, bot, em, yaw, x, z);
+  };
+
+  const pushGlow = (lx: number, ly: number, lz: number, color: string, radius: number): void => {
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const gx = x + worldOffsetX + lx * cosY + lz * sinY;
+    const gy = y + worldOffsetY + ly;
+    const gz = z + worldOffsetZ - lx * sinY + lz * cosY;
+    glows.push({ x: gx, y: gy, z: gz, color, radius });
   };
 
   switch (obj.kind) {
@@ -510,7 +626,7 @@ function appendArtObject(
       // Side glowing windows
       box(hx * 0.94, wy0, -ww, hx * 0.99, wy1, ww, winLit, winLit, winLit, 0.92);
       box(-hx * 0.99, wy0, -ww, -hx * 0.94, wy1, ww, winLit, winLit, winLit, 0.92);
-      glows.push({ x, y: y + (wy0 + wy1) * 0.5, z: z + hz + 0.12, color: '#ffcb66', radius: 1.6 });
+      pushGlow(0, (wy0 + wy1) * 0.5, hz + 0.12, '#ffcb66', 1.6);
       break;
     }
 
@@ -531,8 +647,7 @@ function appendArtObject(
       break;
     }
 
-    case 'warp_gate':
-    case 'stargate': {
+    case 'warp_gate': {
       const mono = face('zu_monolith', 'side');
       const obs = art('art_obsidian');
       const cy = face('cyan_rune', 'side');
@@ -549,23 +664,89 @@ function appendArtObject(
       // Animated rotating holographic portal ring inside gate
       const ringGeo = new THREE.TorusGeometry(Math.min(hx, sy * 0.35) * 0.72, 0.08, 6, 16);
       const ringMat = new THREE.MeshBasicMaterial({
-        color: obj.kind === 'stargate' ? 0xffbe24 : 0x38f2ff,
+        color: 0x38f2ff,
         transparent: true,
         opacity: 0.85,
       });
       const ring = new THREE.Mesh(ringGeo, ringMat);
       ring.position.set(x, y + sy * 0.52, z);
       ring.rotation.y = yaw;
-      root.add(ring);
+      parentGroup.add(ring);
       disposables.push(ringGeo, ringMat);
       animatedParts.push({ mesh: ring, kind: 'warp_ring', speed: 1.4 });
-      glows.push({
-        x,
-        y: y + sy * 0.52,
-        z,
-        color: obj.kind === 'stargate' ? '#ffbe24' : '#38f2ff',
-        radius: 2.6,
+      pushGlow(0, sy * 0.52, 0, '#38f2ff', 2.6);
+      break;
+    }
+
+    case 'stargate': {
+      const mono = face('zu_monolith', 'side');
+      const obs = art('art_obsidian');
+      const cy = face('cyan_rune', 'side');
+      const gold = art('art_gold_metal');
+      const gRune = face('gold_rune', 'side');
+      const pillarW = Math.max(0.48, hx * 0.32);
+      // Grand stepped obsidian & gold ceremonial dais
+      box(-hx * 1.2, 0, -hz * 1.2, hx * 1.2, 0.32, hz * 1.2, gold, obs, obs, 0.25);
+      box(-hx * 1.04, 0.32, -hz * 1.04, hx * 1.04, 0.56, hz * 1.04, mono, mono, obs, 0.2);
+      // Twin monumental Zu pillars with glowing gold & cyan rune channels
+      box(-hx, 0.56, -hz * 0.58, -hx + pillarW, sy, hz * 0.58, gold, mono, mono, 0.35);
+      box(hx - pillarW, 0.56, -hz * 0.58, hx, sy, hz * 0.58, gold, mono, mono, 0.35);
+      box(-hx + pillarW * 0.3, 0.7, -hz * 0.62, -hx + pillarW * 0.72, sy - 0.6, hz * 0.62, cy, cy, cy, 0.92);
+      box(hx - pillarW * 0.72, 0.7, -hz * 0.62, hx - pillarW * 0.3, sy - 0.6, hz * 0.62, cy, cy, cy, 0.92);
+      // Stepped golden crown lintel & apex crest
+      box(-hx * 1.12, sy - 0.62, -hz * 0.65, hx * 1.12, sy + 0.08, hz * 0.65, gold, gRune, obs, 0.88);
+      box(-hx * 0.58, sy + 0.08, -hz * 0.42, hx * 0.58, sy + 0.42, hz * 0.42, gold, cy, gold, 0.92);
+
+      // Twin counter-rotating luminous golden (outer) and cyan (inner) rings!
+      const baseR = Math.max(0.7, Math.min(hx * 0.78, sy * 0.34));
+      const portalHolder = new THREE.Group();
+      portalHolder.position.set(x, y + sy * 0.52, z);
+      portalHolder.rotation.y = yaw;
+
+      // Outer luminous golden ring + 4 cardinal chevron nodes
+      const outerGroup = new THREE.Group();
+      const outerGeo = new THREE.TorusGeometry(baseR, 0.095, 6, 20);
+      const outerMat = new THREE.MeshBasicMaterial({
+        color: 0xffbe24,
+        transparent: true,
+        opacity: 0.92,
       });
+      outerGroup.add(new THREE.Mesh(outerGeo, outerMat));
+      const chevGeo = new THREE.BoxGeometry(0.18, 0.18, 0.18);
+      const chevMat = new THREE.MeshBasicMaterial({ color: 0xfff3a8 });
+      for (let c = 0; c < 4; c++) {
+        const a = (c * Math.PI) / 2;
+        const chev = new THREE.Mesh(chevGeo, chevMat);
+        chev.position.set(Math.cos(a) * baseR, Math.sin(a) * baseR, 0);
+        outerGroup.add(chev);
+      }
+
+      // Inner counter-rotating luminous cyan ring
+      const innerGroup = new THREE.Group();
+      const innerGeo = new THREE.TorusGeometry(baseR * 0.72, 0.072, 6, 18);
+      const innerMat = new THREE.MeshBasicMaterial({
+        color: 0x38f2ff,
+        transparent: true,
+        opacity: 0.9,
+      });
+      innerGroup.add(new THREE.Mesh(innerGeo, innerMat));
+      const coreGeo = new THREE.CircleGeometry(baseR * 0.56, 16);
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: 0x1a4ea8,
+        transparent: true,
+        opacity: 0.36,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      innerGroup.add(new THREE.Mesh(coreGeo, coreMat));
+
+      portalHolder.add(outerGroup, innerGroup);
+      parentGroup.add(portalHolder);
+      disposables.push(outerGeo, outerMat, chevGeo, chevMat, innerGeo, innerMat, coreGeo, coreMat);
+      animatedParts.push({ mesh: outerGroup, kind: 'stargate_ring', speed: 1.15 });
+      animatedParts.push({ mesh: innerGroup, kind: 'stargate_ring', speed: -1.75 });
+      pushGlow(0, sy * 0.52, 0, '#ffbe24', 3.0);
+      pushGlow(0, sy * 0.52, 0.25, '#38f2ff', 2.2);
       break;
     }
 
@@ -604,7 +785,7 @@ function appendArtObject(
       const clapper = new THREE.Mesh(clapperGeo, bellDarkMat);
       clapper.position.y = -sy * 0.67;
       bellPivot.add(crown, body, lip, clapper);
-      root.add(bellPivot);
+      parentGroup.add(bellPivot);
       disposables.push(crownGeo, bodyGeo, lipGeo, clapperGeo, bellBronzeMat, bellGoldMat, bellDarkMat);
       animatedParts.push({ mesh: bellPivot, kind: 'bell_swing', speed: 1 });
       break;
@@ -620,7 +801,7 @@ function appendArtObject(
       // Lantern head
       box(-0.24, sy - 0.45, -0.24, 0.24, sy - 0.06, 0.24, gold, lamp, gold, 1.0);
       box(-0.3, sy - 0.06, -0.3, 0.3, sy + 0.06, 0.3, iron, iron, iron);
-      glows.push({ x, y: y + sy - 0.25, z, color: '#ffcf5c', radius: 1.85 });
+      pushGlow(0, sy - 0.25, 0, '#ffcf5c', 1.85);
       break;
     }
 
@@ -637,7 +818,7 @@ function appendArtObject(
       box(-hx * 0.32, sy * 0.35, -hz * 0.89, hx * 0.32, sy * 0.72, hz * 0.89, rune, rune, rune, 0.9);
       // Pyramidion apex
       box(-hx * 0.55, sy * 0.82, -hz * 0.55, hx * 0.55, sy, hz * 0.55, art('art_gold_metal'), rune, mono, 0.75);
-      glows.push({ x, y: y + sy * 0.55, z, color: obj.kind === 'obelisk' ? '#3cf2ff' : '#ffbe24', radius: 1.5 });
+      pushGlow(0, sy * 0.55, 0, obj.kind === 'obelisk' ? '#3cf2ff' : '#ffbe24', 1.5);
       break;
     }
 
@@ -661,20 +842,61 @@ function appendArtObject(
     }
 
     case 'windmill': {
+      const steel = face('industrial_steel');
       const st = face('village_timber');
       const rf = face('roof_shingle');
-      box(-hx, 0, -hz, hx, sy * 0.78, hz, st, st, st);
-      box(-hx * 0.85, sy * 0.78, -hz * 0.85, hx * 0.85, sy, hz * 0.85, rf, rf, rf);
-      // Rotating windmill sails
+      const gold = art('art_gold_metal');
+      // Industrial steel base + timber body + overhanging roof cap
+      box(-hx * 1.06, 0, -hz * 1.06, hx * 1.06, sy * 0.22, hz * 1.06, steel, steel, steel);
+      box(-hx, sy * 0.22, -hz, hx, sy * 0.78, hz, st, st, steel);
+      box(-hx * 0.88, sy * 0.78, -hz * 0.88, hx * 0.88, sy, hz * 0.88, rf, rf, st);
+      // Side mechanical drive housing
+      box(hx * 0.85, sy * 0.32, -hz * 0.42, hx * 1.18, sy * 0.62, hz * 0.42, steel, gold, steel, 0.2);
+
+      // Rotating windmill sails mounted cleanly on front face (respecting yaw)
+      const windHolder = new THREE.Group();
+      windHolder.position.set(x, y, z);
+      windHolder.rotation.y = yaw;
+
       const bladesGroup = new THREE.Group();
-      bladesGroup.position.set(x, y + sy * 0.7, z + hz + 0.18);
-      const bladeGeo = new THREE.BoxGeometry(sx * 1.8, 0.24, 0.08);
-      const bladeGeo2 = new THREE.BoxGeometry(0.24, sx * 1.8, 0.08);
+      bladesGroup.position.set(0, sy * 0.7, hz + 0.2);
+      const armGeo = new THREE.BoxGeometry(sx * 1.88, 0.14, 0.08);
+      const armGeo2 = new THREE.BoxGeometry(0.14, sx * 1.88, 0.08);
+      const sailGeo = new THREE.BoxGeometry(sx * 0.68, 0.28, 0.05);
+      const sailGeo2 = new THREE.BoxGeometry(0.28, sx * 0.68, 0.05);
+      const armMat = new THREE.MeshBasicMaterial({ color: 0x7c502b });
       const bladeMat = new THREE.MeshBasicMaterial({ color: 0xf4e6cc });
-      bladesGroup.add(new THREE.Mesh(bladeGeo, bladeMat), new THREE.Mesh(bladeGeo2, bladeMat));
-      root.add(bladesGroup);
-      disposables.push(bladeGeo, bladeGeo2, bladeMat);
+      const hubGeo = new THREE.BoxGeometry(0.32, 0.32, 0.2);
+      const hubMat = new THREE.MeshBasicMaterial({ color: 0xd99b26 });
+      bladesGroup.add(
+        new THREE.Mesh(armGeo, armMat),
+        new THREE.Mesh(armGeo2, armMat),
+        new THREE.Mesh(hubGeo, hubMat),
+      );
+      const sL = new THREE.Mesh(sailGeo, bladeMat);
+      sL.position.set(-sx * 0.55, 0.14, 0.02);
+      const sR = new THREE.Mesh(sailGeo, bladeMat);
+      sR.position.set(sx * 0.55, -0.14, 0.02);
+      const sT = new THREE.Mesh(sailGeo2, bladeMat);
+      sT.position.set(0.14, sx * 0.55, 0.02);
+      const sB = new THREE.Mesh(sailGeo2, bladeMat);
+      sB.position.set(-0.14, -sx * 0.55, 0.02);
+      bladesGroup.add(sL, sR, sT, sB);
+      windHolder.add(bladesGroup);
+      disposables.push(armGeo, armGeo2, sailGeo, sailGeo2, armMat, bladeMat, hubGeo, hubMat);
       animatedParts.push({ mesh: bladesGroup, kind: 'windmill_blades', speed: 0.75 });
+
+      // Twin interlocking industrial toothed gears (bronze primary + steel secondary)
+      const gearRadius = Math.max(0.42, Math.min(0.85, hx * 0.52));
+      const bigGear = buildToothedGearGroup(gearRadius, 0.16, 8, 0xb87a2a, 0xffc65c, disposables);
+      bigGear.position.set(-hx * 0.36, sy * 0.36, hz + 0.16);
+      const smallGear = buildToothedGearGroup(gearRadius * 0.68, 0.16, 6, 0x5c6d7d, 0x9eb2c4, disposables);
+      smallGear.position.set(hx * 0.32, sy * 0.46, hz + 0.18);
+      windHolder.add(bigGear, smallGear);
+      animatedParts.push({ mesh: bigGear, kind: 'windmill_gear', speed: 1.15 });
+      animatedParts.push({ mesh: smallGear, kind: 'windmill_gear', speed: -1.72 });
+
+      parentGroup.add(windHolder);
       break;
     }
 
@@ -687,18 +909,78 @@ function appendArtObject(
       box(-hx * 0.82, sy * 0.62, -hz * 0.82, hx * 0.82, sy * 0.82, hz * 0.82, marble, marble, marble);
       box(-hx * 0.65, sy * 0.82, -hz * 0.65, hx * 0.65, sy * 0.95, hz * 0.65, lamp, lamp, lamp, 1.0);
       box(-hx * 0.78, sy * 0.95, -hz * 0.78, hx * 0.78, sy * 1.06, hz * 0.78, brick, brick, brick);
-      glows.push({ x, y: y + sy * 0.88, z, color: '#fff3a8', radius: 3.2 });
+      pushGlow(0, sy * 0.88, 0, '#fff3a8', 3.2);
       break;
     }
 
     case 'clock_tower': {
       const st = face('stone_block');
       const gold = art('art_gold_metal');
+      const obs = art('art_obsidian');
       const faceTile = face('zu_monolith');
-      box(-hx, 0, -hz, hx, sy * 0.85, hz, st, st, st);
-      box(-hx * 1.05, sy * 0.85, -hz * 1.05, hx * 1.05, sy, hz * 1.05, gold, gold, st, 0.35);
-      // Glowing clock face inlay
-      box(-hx * 0.65, sy * 0.45, hz * 0.98, hx * 0.65, sy * 0.78, hz * 1.04, gold, faceTile, gold, 0.8);
+      // Sculpted stone tower shaft + bronze cornice + belfry spire cap
+      box(-hx * 1.06, 0, -hz * 1.06, hx * 1.06, 0.45, hz * 1.06, gold, st, st);
+      box(-hx, 0.45, -hz, hx, sy * 0.84, hz, st, st, st);
+      box(-hx * 1.08, sy * 0.84, -hz * 1.08, hx * 1.08, sy * 0.94, hz * 1.08, gold, gold, st, 0.4);
+      box(-hx * 0.65, sy * 0.94, -hz * 0.65, hx * 0.65, sy * 1.06, hz * 0.65, gold, faceTile, gold, 0.55);
+
+      // Ornate recessed clock dial bezel on front face
+      const dialY = sy * 0.6;
+      const dialR = Math.max(0.75, Math.min(hx * 0.72, sy * 0.22));
+      box(-dialR * 1.12, dialY - dialR * 1.12, hz * 0.94, dialR * 1.12, dialY + dialR * 1.12, hz * 1.03, gold, gold, gold, 0.6);
+      box(-dialR * 0.95, dialY - dialR * 0.95, hz * 1.01, dialR * 0.95, dialY + dialR * 0.95, hz * 1.06, obs, faceTile, obs, 0.45);
+
+      // Mount dial hour markers & 4 distinct rotating golden/silver/red/blue clock_hand meshes!
+      const clockHolder = new THREE.Group();
+      clockHolder.position.set(x, y + dialY, z);
+      clockHolder.rotation.y = yaw;
+
+      const dialFrontZ = hz * 1.08;
+      const tickGeo = new THREE.BoxGeometry(0.08, 0.16, 0.05);
+      const tickMat = new THREE.MeshBasicMaterial({ color: 0xffd24c });
+      for (let m = 0; m < 12; m++) {
+        const a = (m / 12) * Math.PI * 2;
+        const tick = new THREE.Mesh(tickGeo, tickMat);
+        tick.position.set(Math.sin(a) * dialR * 0.8, Math.cos(a) * dialR * 0.8, dialFrontZ);
+        tick.rotation.z = -a;
+        clockHolder.add(tick);
+      }
+
+      const makeClockHand = (
+        kind: 'second' | 'minute' | 'hour' | 'day',
+        len: number,
+        width: number,
+        color: number,
+        zOffset: number,
+        speed: number,
+      ): void => {
+        const pivot = new THREE.Group();
+        pivot.position.set(0, 0, dialFrontZ + zOffset);
+        const geo = new THREE.BoxGeometry(width, len, 0.05);
+        const mat = new THREE.MeshBasicMaterial({ color });
+        const blade = new THREE.Mesh(geo, mat);
+        blade.position.y = len * 0.44;
+        pivot.add(blade);
+        clockHolder.add(pivot);
+        disposables.push(geo, mat);
+        animatedParts.push({ mesh: pivot, kind: 'clock_hand', speed, clockHandKind: kind });
+      };
+
+      // Golden day hand, silver hour hand, blue minute hand, red second hand
+      makeClockHand('day', dialR * 0.56, 0.11, 0xffbe24, 0.03, 0.035);
+      makeClockHand('hour', dialR * 0.64, 0.1, 0xdce8f5, 0.07, 0.11);
+      makeClockHand('minute', dialR * 0.78, 0.08, 0x38a8ff, 0.11, 0.34);
+      makeClockHand('second', dialR * 0.88, 0.055, 0xff3b4e, 0.15, 1.15);
+
+      const bossGeo = new THREE.BoxGeometry(0.18, 0.18, 0.22);
+      const bossMat = new THREE.MeshBasicMaterial({ color: 0xffe680 });
+      const boss = new THREE.Mesh(bossGeo, bossMat);
+      boss.position.set(0, 0, dialFrontZ + 0.1);
+      clockHolder.add(boss);
+
+      parentGroup.add(clockHolder);
+      disposables.push(tickGeo, tickMat, bossGeo, bossMat);
+      pushGlow(0, dialY, hz + 0.25, '#ffd870', 2.4);
       break;
     }
 
@@ -711,7 +993,7 @@ function appendArtObject(
       const ringMat = new THREE.MeshBasicMaterial({ color: 0xffd24c });
       const ring = new THREE.Mesh(ringGeo, ringMat);
       ring.position.set(x, y + sy * 0.72, z);
-      root.add(ring);
+      parentGroup.add(ring);
       disposables.push(ringGeo, ringMat);
       animatedParts.push({ mesh: ring, kind: 'orrery_ring', speed: 0.9 });
       break;
@@ -720,16 +1002,44 @@ function appendArtObject(
     case 'heart_altar': {
       const obs = art('art_obsidian');
       const gold = art('art_gold_metal');
-      box(-hx, 0, -hz, hx, 0.4, hz, gold, obs, obs, 0.35);
-      box(-hx * 0.65, 0.4, -hz * 0.65, hx * 0.65, sy, hz * 0.65, gold, face('void_crystal'), obs, 0.85);
-      glows.push({ x, y: y + sy + 0.3, z, color: '#ff3d74', radius: 2.0 });
+      const vc = face('void_crystal');
+      // Ceremonial stepped obsidian & gold dais
+      box(-hx * 1.15, 0, -hz * 1.15, hx * 1.15, 0.34, hz * 1.15, gold, obs, obs, 0.35);
+      box(-hx * 0.96, 0.34, -hz * 0.9, hx * 0.96, 0.62, hz * 0.9, gold, vc, obs, 0.65);
+
+      // 3 sculpted Heart Crystal pedestals arranged across the altar!
+      const pedSpread = Math.max(0.68, hx * 0.64);
+      const pedW = Math.min(0.32, hx * 0.24);
+      const pedOffsets = [-pedSpread, 0, pedSpread];
+      for (let p = 0; p < pedOffsets.length; p++) {
+        const px = pedOffsets[p];
+        const ph = p === 1 ? sy * 1.06 : sy * 0.9;
+        // Obsidian plinth shaft
+        box(px - pedW, 0.62, -pedW, px + pedW, ph - 0.18, pedW, gold, obs, obs, 0.4);
+        // Gold socket collar + glowing crimson/violet crystal cradle
+        box(px - pedW * 1.18, ph - 0.18, -pedW * 1.18, px + pedW * 1.18, ph, pedW * 1.18, gold, gold, obs, 0.85);
+        box(px - pedW * 0.62, ph, -pedW * 0.62, px + pedW * 0.62, ph + 0.14, pedW * 0.62, vc, vc, vc, 1.0);
+        pushGlow(px, ph + 0.3, 0, '#ff3d74', 1.45);
+      }
+      pushGlow(0, sy + 0.45, 0, '#ff2b63', 2.4);
       break;
     }
 
     case 'tombstone': {
       const sl = face('grave_slate');
-      box(-hx, 0, -hz * 0.7, hx, sy * 0.82, hz * 0.7, sl, sl, sl);
-      box(-hx * 0.72, sy * 0.82, -hz * 0.7, hx * 0.72, sy, hz * 0.7, sl, sl, sl);
+      const rune = face('cyan_rune');
+      // Weathered stepped plinth + chamfered slate monolith slab
+      box(-hx * 1.12, 0, -hz * 0.88, hx * 1.12, 0.24, hz * 0.88, sl, sl, sl);
+      box(-hx, 0.24, -hz * 0.68, hx, sy * 0.82, hz * 0.68, sl, sl, sl);
+      box(-hx * 0.72, sy * 0.82, -hz * 0.68, hx * 0.72, sy, hz * 0.68, sl, sl, sl);
+      // Etched glowing rune cross on the front face!
+      const crossW = Math.max(0.08, hx * 0.18);
+      const crossArm = Math.max(0.24, hx * 0.54);
+      const frontZ0 = hz * 0.64;
+      const frontZ1 = hz * 0.74;
+      box(-crossW, sy * 0.32, frontZ0, crossW, sy * 0.82, frontZ1, rune, rune, rune, 0.96);
+      box(-crossArm, sy * 0.56, frontZ0, crossArm, sy * 0.56 + crossW * 1.9, frontZ1, rune, rune, rune, 0.96);
+      pushGlow(0, sy * 0.58, hz * 0.82, '#4ef7ff', 1.35);
       break;
     }
 
@@ -740,12 +1050,51 @@ function appendArtObject(
       break;
     }
 
-    case 'valve_stand':
+    case 'valve_stand': {
+      const brass = art('art_gold_metal');
+      const steel = face('industrial_steel');
+      // Industrial pipe base + mounting bonnet
+      box(-0.32, 0, -0.32, 0.32, 0.22, 0.32, steel, steel, steel);
+      box(-0.18, 0.22, -0.18, 0.18, sy * 0.78, 0.18, steel, steel, steel);
+      box(-0.26, sy * 0.64, -0.26, 0.26, sy * 0.84, 0.26, brass, brass, brass, 0.35);
+
+      // Sculpted crimson spoked valve wheel mounted on front of stand!
+      const wheelHolder = new THREE.Group();
+      wheelHolder.position.set(x, y + sy * 0.74, z);
+      wheelHolder.rotation.y = yaw;
+
+      const rimR = Math.max(0.38, Math.min(0.65, hx * 0.85));
+      const rimGeo = new THREE.TorusGeometry(rimR, 0.065, 6, 16);
+      const spokeGeo1 = new THREE.BoxGeometry(rimR * 1.9, 0.08, 0.06);
+      const spokeGeo2 = new THREE.BoxGeometry(0.08, rimR * 1.9, 0.06);
+      const nutGeo = new THREE.BoxGeometry(0.18, 0.18, 0.14);
+      const wheelMat = new THREE.MeshBasicMaterial({ color: 0xd92b3a });
+      const nutMat = new THREE.MeshBasicMaterial({ color: 0xffbe24 });
+
+      const wheelGroup = new THREE.Group();
+      wheelGroup.position.set(0, 0, 0.24);
+      wheelGroup.add(
+        new THREE.Mesh(rimGeo, wheelMat),
+        new THREE.Mesh(spokeGeo1, wheelMat),
+        new THREE.Mesh(spokeGeo2, wheelMat),
+        new THREE.Mesh(nutGeo, nutMat),
+      );
+      wheelHolder.add(wheelGroup);
+      parentGroup.add(wheelHolder);
+      disposables.push(rimGeo, spokeGeo1, spokeGeo2, nutGeo, wheelMat, nutMat);
+      break;
+    }
+
     case 'telescope_stand': {
       const brass = art('art_gold_metal');
       const steel = face('industrial_steel');
-      box(-0.22, 0, -0.22, 0.22, sy * 0.72, 0.22, steel, steel, steel);
-      box(-hx * 0.7, sy * 0.72, -0.25, hx * 0.7, sy, 0.25, brass, brass, brass, 0.35);
+      const cy = face('cyan_rune');
+      // Brass observatory tripod pedestal + optical telescope tube
+      box(-0.34, 0, -0.34, 0.34, 0.2, 0.34, steel, steel, steel);
+      box(-0.16, 0.2, -0.16, 0.16, sy * 0.72, 0.16, steel, steel, steel);
+      box(-hx * 0.78, sy * 0.72, -0.2, hx * 0.78, sy * 0.98, 0.2, brass, brass, brass, 0.4);
+      box(hx * 0.72, sy * 0.7, -0.24, hx * 0.86, sy, 0.24, cy, cy, cy, 0.9);
+      pushGlow(hx * 0.8, sy * 0.85, 0, '#75e8ff', 1.3);
       break;
     }
 
@@ -919,6 +1268,8 @@ export function buildLevelVisuals(
   atlas: TrixelAtlasBundle,
   trixelMaterial: THREE.ShaderMaterial,
   waterfallMaterial: THREE.ShaderMaterial,
+  pivotAngles?: Readonly<Record<string, number>>,
+  entities?: readonly RuntimeEntity[],
 ): BuiltLevelVisuals {
   const root = new THREE.Group();
   const disposables: Array<{ dispose(): void }> = [];
@@ -926,17 +1277,56 @@ export function buildLevelVisuals(
   const lanternGlows: LanternGlowPoint[] = [];
   const waterfallMeshes: THREE.Mesh[] = [];
 
-  // 1. Single merged BufferGeometry for ALL room triles
-  const trileGeo = buildTrileRoomGeometry(level.triles, getTrileDef, atlas);
+  // 1. Single merged BufferGeometry for ALL room triles (respecting shattered DestructibleWalls)
+  const trileGeo = buildTrileRoomGeometry(level.triles, getTrileDef, atlas, entities);
   const trileMesh = new THREE.Mesh(trileGeo, trixelMaterial);
   trileMesh.frustumCulled = false;
   root.add(trileMesh);
   disposables.push(trileGeo);
 
-  // 2. Single merged BufferGeometry for ALL ArtObjects + Door Frames
+  // 2. Single merged BufferGeometry for static ArtObjects + Door Frames, plus smooth Pivot groups
   const artAcc = new MeshAccumulator();
   for (let i = 0; i < level.artObjects.length; i++) {
-    appendArtObject(artAcc, level.artObjects[i], atlas, lanternGlows, animatedParts, root, disposables);
+    const obj = level.artObjects[i];
+    if (obj.pivotGroupId) {
+      const pivotGroup = new THREE.Group();
+      pivotGroup.position.set(obj.x, obj.y, obj.z);
+      const baseYaw = obj.yaw ?? 0;
+      const steps = pivotAngles?.[obj.pivotGroupId] ?? 0;
+      pivotGroup.rotation.y = baseYaw + steps * (Math.PI * 0.5);
+
+      const localAcc = new MeshAccumulator();
+      const localObj: ArtObjectDef = { ...obj, x: 0, y: 0, z: 0, yaw: 0 };
+      appendArtObject(
+        localAcc,
+        localObj,
+        atlas,
+        lanternGlows,
+        animatedParts,
+        pivotGroup,
+        disposables,
+        obj.x,
+        obj.y,
+        obj.z,
+      );
+      if (!localAcc.isEmpty) {
+        const localGeo = localAcc.toBufferGeometry();
+        const localMesh = new THREE.Mesh(localGeo, trixelMaterial);
+        localMesh.frustumCulled = false;
+        pivotGroup.add(localMesh);
+        disposables.push(localGeo);
+      }
+      root.add(pivotGroup);
+      animatedParts.push({
+        mesh: pivotGroup,
+        kind: 'pivot_art',
+        speed: 0,
+        pivotGroupId: obj.pivotGroupId,
+        baseYaw,
+      });
+    } else {
+      appendArtObject(artAcc, obj, atlas, lanternGlows, animatedParts, root, disposables);
+    }
   }
   appendDoorFrames(artAcc, level.doors, atlas, lanternGlows);
 

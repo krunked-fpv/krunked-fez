@@ -3,9 +3,12 @@
 // Implements RendererController cleanly with:
 // - Pixel-crisp NearestFilter 16x16x16-trixel terrain & stylized voxel ArtObjects
 // - Smooth 5-phase Dawn/Day/Dusk/Night sky dome & drifting cloud shadows
-// - Behind-wall protagonist silhouette cutout (THREE.GreaterDepth)
+// - Behind-wall protagonist silhouette cutout (THREE.GreaterDepth, gated on inBackground)
 // - Floating iridescent rotating 3D Dot tesseract companion
-// - Animated water caustics, waterfalls, fireflies, sparkles, rain
+// - Full Wave 2 dynamic puzzle 3D actors (SpinBlock, CrumbleBlock, GeyserPlatform,
+//   PivotPillar, ValveWheel, Tombstone, ClockHand, DestructibleWall, HeartAltar,
+//   BlackHole, CodeMachine/TetrominoObelisk, Telescope) — zero per-frame allocations!
+// - Atmospheric biome weather (diagonal rain streaks, lava embers, memory void motes)
 // - ColorSwap post-processing (None | VirtualBoy | Gameboy | Cmyk) & First-Person 75° FOV
 // - Pixel-Perfect integer scaling vs Full Aspect + Classic 60Hz Snap toggle
 // - Live Built-In <-> Custom Asset Pack texture switching
@@ -19,6 +22,7 @@ import {
   type DayPhase,
   type LevelDef,
   type LiquidType,
+  type OrthoViewpoint,
   type RenderSettings,
   type RendererController,
   type RuntimeEntity,
@@ -171,6 +175,25 @@ function colorSwapToInt(mode: ColorSwapMode): number {
   }
 }
 
+function faceToYaw(face: OrthoViewpoint): number {
+  switch (face) {
+    case 'Front':
+      return 0;
+    case 'Right':
+      return Math.PI * 0.5;
+    case 'Back':
+      return Math.PI;
+    case 'Left':
+      return -Math.PI * 0.5;
+  }
+}
+
+function shortestAngleLerp(current: number, target: number, factor: number): number {
+  let diff = ((target - current + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return current + diff * factor;
+}
+
 // ============================================================================
 // FLOATING IRIDESCENT 3D DOT TESSERACT COMPANION
 // ============================================================================
@@ -251,16 +274,311 @@ function createDotVisual(): DotVisual {
 }
 
 // ============================================================================
+// ATMOSPHERIC BIOME WEATHER POOL (Zero Per-Frame GC InstancedMesh)
+// Diagonal rain streaks (hasRain), floating glowing embers (Lava),
+// and iridescent void shimmer motes (memory biome).
+// ============================================================================
+
+type WeatherKind = 'diagonal_rain' | 'lava_ember' | 'void_mote';
+
+interface WeatherParticle {
+  active: boolean;
+  kind: WeatherKind;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  life: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  phase: number;
+  rotZ: number;
+}
+
+const MAX_WEATHER = 180;
+
+class BiomeWeatherPool {
+  readonly mesh: THREE.InstancedMesh;
+  private readonly geometry: THREE.BoxGeometry;
+  private readonly material: THREE.MeshBasicMaterial;
+  private readonly slots: WeatherParticle[];
+  private readonly dummyMatrix = new THREE.Matrix4();
+  private readonly dummyPos = new THREE.Vector3();
+  private readonly dummyQuat = new THREE.Quaternion();
+  private readonly dummyEuler = new THREE.Euler();
+  private readonly dummyScale = new THREE.Vector3();
+  private readonly tempColor = new THREE.Color();
+  private cursor = 0;
+  private rngState = 0x72a39e1b;
+  private spawnAccum = 0;
+
+  constructor() {
+    this.geometry = new THREE.BoxGeometry(1, 1, 1);
+    this.material = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.88,
+      depthWrite: false,
+    });
+    this.mesh = new THREE.InstancedMesh(this.geometry, this.material, MAX_WEATHER);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 13;
+
+    this.slots = new Array<WeatherParticle>(MAX_WEATHER);
+    this.dummyScale.set(0, 0, 0);
+    this.dummyMatrix.compose(this.dummyPos, this.dummyQuat, this.dummyScale);
+    for (let i = 0; i < MAX_WEATHER; i++) {
+      this.slots[i] = {
+        active: false,
+        kind: 'diagonal_rain',
+        x: 0,
+        y: -999,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        age: 0,
+        life: 1,
+        sx: 0.05,
+        sy: 0.05,
+        sz: 0.05,
+        phase: 0,
+        rotZ: 0,
+      };
+      this.mesh.setMatrixAt(i, this.dummyMatrix);
+      this.mesh.setColorAt(i, this.tempColor.setHex(0xffffff));
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+  }
+
+  private rand(): number {
+    let t = (this.rngState = (this.rngState + 0x6d2b79f5) | 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  private alloc(): number {
+    for (let n = 0; n < MAX_WEATHER; n++) {
+      const idx = (this.cursor + n) % MAX_WEATHER;
+      if (!this.slots[idx].active) {
+        this.cursor = (idx + 1) % MAX_WEATHER;
+        return idx;
+      }
+    }
+    const idx = this.cursor;
+    this.cursor = (this.cursor + 1) % MAX_WEATHER;
+    return idx;
+  }
+
+  update(level: LevelDef, state: SimState, dtSec: number): void {
+    const dt = Math.min(0.05, Math.max(0, dtSec));
+    const hasRain = Boolean(level.hasRain);
+    const hasLava = level.liquidType === 'Lava' || level.biome === 'lava';
+    const hasVoid = level.biome === 'memory';
+    const c = state.camera.center;
+
+    let colorDirty = false;
+
+    if (hasRain || hasLava || hasVoid) {
+      this.spawnAccum += dt;
+      const interval = hasRain ? 0.018 : hasLava ? 0.045 : 0.055;
+      let spawned = 0;
+      while (this.spawnAccum >= interval && spawned < 8) {
+        this.spawnAccum -= interval;
+        spawned++;
+
+        if (hasRain) {
+          const idx = this.alloc();
+          const s = this.slots[idx];
+          s.active = true;
+          s.kind = 'diagonal_rain';
+          s.age = 0;
+          s.life = 0.85 + this.rand() * 0.45;
+          s.x = c.x + (this.rand() - 0.5) * 32 + 4;
+          s.y = c.y + 11 + this.rand() * 5;
+          s.z = c.z + (this.rand() - 0.5) * 32;
+          s.vx = -4.2 - this.rand() * 1.4;
+          s.vy = -18.0 - this.rand() * 4.5;
+          s.vz = -1.2;
+          s.sx = 0.032;
+          s.sy = 0.88 + this.rand() * 0.32;
+          s.sz = 0.032;
+          s.rotZ = -0.24;
+          s.phase = this.rand() * Math.PI * 2;
+          this.tempColor.setHex(this.rand() > 0.35 ? 0xb8e6ff : 0xe0f5ff);
+          this.mesh.setColorAt(idx, this.tempColor);
+          colorDirty = true;
+        } else if (hasLava) {
+          const idx = this.alloc();
+          const s = this.slots[idx];
+          s.active = true;
+          s.kind = 'lava_ember';
+          s.age = 0;
+          s.life = 2.2 + this.rand() * 2.0;
+          s.x = c.x + (this.rand() - 0.5) * 26;
+          s.y = Math.max(level.liquidHeight - 0.3, c.y - 7) + this.rand() * 3.5;
+          s.z = c.z + (this.rand() - 0.5) * 26;
+          s.vx = (this.rand() - 0.5) * 0.85;
+          s.vy = 1.45 + this.rand() * 1.95;
+          s.vz = (this.rand() - 0.5) * 0.85;
+          const sz = 0.08 + this.rand() * 0.08;
+          s.sx = sz;
+          s.sy = sz;
+          s.sz = sz;
+          s.rotZ = 0;
+          s.phase = this.rand() * Math.PI * 2;
+          const roll = this.rand();
+          this.tempColor.setHex(roll > 0.65 ? 0xfff08a : roll > 0.3 ? 0xff9b26 : 0xff461f);
+          this.mesh.setColorAt(idx, this.tempColor);
+          colorDirty = true;
+        } else if (hasVoid) {
+          const idx = this.alloc();
+          const s = this.slots[idx];
+          s.active = true;
+          s.kind = 'void_mote';
+          s.age = 0;
+          s.life = 2.8 + this.rand() * 2.4;
+          s.x = c.x + (this.rand() - 0.5) * 28;
+          s.y = c.y + (this.rand() - 0.5) * 16;
+          s.z = c.z + (this.rand() - 0.5) * 28;
+          s.vx = (this.rand() - 0.5) * 0.45;
+          s.vy = (this.rand() - 0.4) * 0.55;
+          s.vz = (this.rand() - 0.5) * 0.45;
+          const sz = 0.09 + this.rand() * 0.09;
+          s.sx = sz;
+          s.sy = sz * (this.rand() > 0.5 ? 1.8 : 1.0);
+          s.sz = sz;
+          s.rotZ = this.rand() * Math.PI;
+          s.phase = this.rand() * Math.PI * 2;
+          const roll = this.rand();
+          this.tempColor.setHex(
+            roll > 0.72 ? 0x38f2ff : roll > 0.44 ? 0xff4fd8 : roll > 0.2 ? 0xffe066 : 0x9b6bff,
+          );
+          this.mesh.setColorAt(idx, this.tempColor);
+          colorDirty = true;
+        }
+      }
+      if (this.spawnAccum > 0.2) this.spawnAccum = 0;
+    }
+
+    let matrixDirty = false;
+    for (let i = 0; i < MAX_WEATHER; i++) {
+      const s = this.slots[i];
+      if (!s.active) continue;
+      matrixDirty = true;
+      s.age += dt;
+      if (s.age >= s.life) {
+        s.active = false;
+        this.dummyPos.set(0, -999, 0);
+        this.dummyScale.set(0, 0, 0);
+        this.dummyQuat.identity();
+        this.dummyMatrix.compose(this.dummyPos, this.dummyQuat, this.dummyScale);
+        this.mesh.setMatrixAt(i, this.dummyMatrix);
+        continue;
+      }
+
+      const t = s.age / s.life;
+      let sc = 1.0;
+
+      if (s.kind === 'diagonal_rain') {
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        s.z += s.vz * dt;
+        this.dummyEuler.set(0, state.viewRotation.currentYaw, s.rotZ);
+        this.dummyQuat.setFromEuler(this.dummyEuler);
+      } else if (s.kind === 'lava_ember') {
+        s.x += (s.vx + Math.sin(s.age * 3.2 + s.phase) * 0.55) * dt;
+        s.y += s.vy * dt;
+        s.z += (s.vz + Math.cos(s.age * 2.8 + s.phase) * 0.55) * dt;
+        sc = Math.sin(t * Math.PI) * (0.65 + 0.35 * Math.sin(s.age * 11.0 + s.phase));
+        this.dummyEuler.set(s.age * 1.6, s.age * 2.1, s.phase);
+        this.dummyQuat.setFromEuler(this.dummyEuler);
+      } else {
+        s.x += (s.vx + Math.sin(s.age * 1.5 + s.phase) * 0.35) * dt;
+        s.y += (s.vy + Math.cos(s.age * 1.3 + s.phase) * 0.3) * dt;
+        s.z += (s.vz + Math.cos(s.age * 1.7 + s.phase) * 0.35) * dt;
+        sc = Math.sin(t * Math.PI) * (0.55 + 0.45 * Math.sin(s.age * 5.2 + s.phase));
+        this.dummyEuler.set(s.age * 0.9 + s.phase, s.age * 1.4, s.rotZ + s.age * 0.7);
+        this.dummyQuat.setFromEuler(this.dummyEuler);
+      }
+
+      this.dummyPos.set(s.x, s.y, s.z);
+      this.dummyScale.set(s.sx * sc, s.sy * sc, s.sz * sc);
+      this.dummyMatrix.compose(this.dummyPos, this.dummyQuat, this.dummyScale);
+      this.mesh.setMatrixAt(i, this.dummyMatrix);
+    }
+
+    if (matrixDirty) this.mesh.instanceMatrix.needsUpdate = true;
+    if (colorDirty && this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+  }
+
+  clear(): void {
+    this.spawnAccum = 0;
+    this.dummyPos.set(0, -999, 0);
+    this.dummyScale.set(0, 0, 0);
+    this.dummyQuat.identity();
+    this.dummyMatrix.compose(this.dummyPos, this.dummyQuat, this.dummyScale);
+    for (let i = 0; i < MAX_WEATHER; i++) {
+      this.slots[i].active = false;
+      this.mesh.setMatrixAt(i, this.dummyMatrix);
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  dispose(): void {
+    this.geometry.dispose();
+    this.material.dispose();
+  }
+}
+
+// ============================================================================
 // RUNTIME ENTITY VISUALS (Reusable per-room meshes, zero per-frame allocations)
 // ============================================================================
+
+type EntityVisualKind =
+  | 'cube3d'
+  | 'crate3d'
+  | 'sprite'
+  | 'blackhole'
+  | 'switch'
+  | 'spinblock'
+  | 'crumbleblock'
+  | 'geyser'
+  | 'pivotpillar'
+  | 'valvewheel'
+  | 'tombstone'
+  | 'clockhand'
+  | 'destructiblewall'
+  | 'heartaltar'
+  | 'codemachine'
+  | 'telescope';
 
 interface EntityVisualSlot {
   id: string;
   object: THREE.Object3D;
-  kind: 'cube3d' | 'crate3d' | 'sprite' | 'blackhole' | 'switch';
+  kind: EntityVisualKind;
   spriteMat?: THREE.ShaderMaterial;
   coreMesh?: THREE.Mesh;
+  coreMat?: THREE.MeshBasicMaterial;
+  accentMesh?: THREE.Mesh;
+  accentMat?: THREE.MeshBasicMaterial;
   wireMesh?: THREE.LineSegments;
+  wireMat?: THREE.LineBasicMaterial;
+  wireMesh2?: THREE.LineSegments;
+  wireMat2?: THREE.LineBasicMaterial;
+  rotorGroup?: THREE.Group;
+  extraMeshes?: THREE.Object3D[];
+  extraMats?: THREE.MeshBasicMaterial[];
+  animBlend: number;
+  currentAngle: number;
+  initializedAngle: boolean;
 }
 
 // ============================================================================
@@ -297,12 +615,15 @@ export class FezRenderer implements RendererController {
   private readonly silhouetteMat: THREE.ShaderMaterial;
   private readonly dotVisual: DotVisual;
   private readonly particles: ParticlePool;
+  private readonly biomeWeather: BiomeWeatherPool;
 
   private readonly sharedQuadGeo: THREE.PlaneGeometry;
   private readonly skyQuadGeo: THREE.PlaneGeometry;
   private readonly postQuadGeo: THREE.PlaneGeometry;
   private readonly sharedCubeGeo: THREE.BoxGeometry;
   private readonly sharedCubeEdges: THREE.EdgesGeometry;
+  private readonly sharedCylinderGeo: THREE.CylinderGeometry;
+  private readonly sharedTorusGeo: THREE.TorusGeometry;
   private readonly glowHaloTexture: THREE.CanvasTexture | null;
 
   private levelVisuals: BuiltLevelVisuals | null = null;
@@ -314,6 +635,7 @@ export class FezRenderer implements RendererController {
   private readonly entityGroup = new THREE.Group();
   private readonly entitySlots = new Map<string, EntityVisualSlot>();
   private readonly entityDisposables: Array<{ dispose(): void }> = [];
+  private readonly pivotDisplayAngles = new Map<string, number>();
 
   private currentLevelId: string | null = null;
   private currentSkyCache: Record<DayPhase, ResolvedPhasePalette> | null = null;
@@ -325,6 +647,7 @@ export class FezRenderer implements RendererController {
   private viewportH = 720;
   private elapsedTime = 0;
   private bellSwingAmplitude = 0;
+  private valveSpinImpulse = 0;
   private lastDrawCalls = 0;
   private lastScaleMode: RenderSettings['scaleMode'] = 'full_aspect';
 
@@ -399,10 +722,12 @@ export class FezRenderer implements RendererController {
     this.waterMaterial = createWaterSurfaceMaterial(this.atlas.waterCausticTexture);
     this.waterfallMaterial = createWaterfallMaterial(this.atlas.waterfallTexture);
 
-    // Shared reusable geometries
+    // Shared reusable geometries (zero per-frame allocations)
     this.sharedQuadGeo = new THREE.PlaneGeometry(1, 1);
     this.sharedCubeGeo = new THREE.BoxGeometry(1, 1, 1);
     this.sharedCubeEdges = new THREE.EdgesGeometry(this.sharedCubeGeo);
+    this.sharedCylinderGeo = new THREE.CylinderGeometry(0.5, 0.5, 1, 12);
+    this.sharedTorusGeo = new THREE.TorusGeometry(0.45, 0.068, 6, 16);
     this.glowHaloTexture = this.createRadialGlowTexture();
 
     // Protagonist billboard + Behind-wall Silhouette Cutout clone (GreaterDepth)
@@ -419,8 +744,9 @@ export class FezRenderer implements RendererController {
     // Floating iridescent rotating 3D Dot tesseract
     this.dotVisual = createDotVisual();
 
-    // Pre-allocated instanced pixel particle pool
+    // Pre-allocated instanced pixel particle & atmospheric biome weather pools
     this.particles = new ParticlePool();
+    this.biomeWeather = new BiomeWeatherPool();
 
     this.scene.add(
       this.playerMesh,
@@ -429,6 +755,7 @@ export class FezRenderer implements RendererController {
       this.entityGroup,
       this.glowGroup,
       this.particles.mesh,
+      this.biomeWeather.mesh,
     );
 
     // Post-process scene (ColorSwap + 75° First-Person subtle vignette)
@@ -516,12 +843,21 @@ export class FezRenderer implements RendererController {
   // ==========================================================================
 
   loadLevel(level: LevelDef, state: SimState): void {
+    const isSameRoom = this.currentLevelId === level.id;
     this.clearCurrentLevel();
     this.currentLevelId = level.id;
     this.currentLiquidType = level.liquidType;
     this.currentTrileSet = level.trileSet;
     this.syncAssetPackTextures();
-    this.particles.clear();
+
+    if (!isSameRoom) {
+      this.particles.clear();
+      this.biomeWeather.clear();
+      this.pivotDisplayAngles.clear();
+      for (const [groupId, steps] of Object.entries(state.puzzleState.pivotAngles)) {
+        this.pivotDisplayAngles.set(groupId, steps * (Math.PI * 0.5));
+      }
+    }
 
     // Cache resolved SkyVisualPalette for this level
     const rawPalette = this.getSkyPalette?.(level.skyId);
@@ -532,16 +868,31 @@ export class FezRenderer implements RendererController {
       Night: toResolvedColors(resolvePhase(rawPalette, 'Night'), DEFAULT_SKY_PHASES.Night),
     };
 
-    // Build merged trile & ArtObject geometry ONCE
+    // Build merged trile & ArtObject geometry ONCE (respecting pivotAngles & shattered DestructibleWalls)
     const built = buildLevelVisuals(
       level,
       this.getTrileDef,
       this.atlas,
       this.trixelMaterial,
       this.waterfallMaterial,
+      state.puzzleState.pivotAngles,
+      state.entities,
     );
     this.levelVisuals = built;
     this.scene.add(built.root);
+
+    // If same-room rebuild triggered by pivot_turn, restore current display angles so rotation glides smoothly!
+    if (isSameRoom) {
+      for (let i = 0; i < built.animatedParts.length; i++) {
+        const part = built.animatedParts[i];
+        if (part.kind === 'pivot_art' && part.pivotGroupId) {
+          const prevAngle = this.pivotDisplayAngles.get(part.pivotGroupId);
+          if (prevAngle !== undefined) {
+            part.mesh.rotation.y = (part.baseYaw ?? 0) + prevAngle;
+          }
+        }
+      }
+    }
 
     // Lantern / cottage window warm point glow halos (intensity scales up at Dusk/Night)
     if (this.glowHaloTexture) {
@@ -673,10 +1024,21 @@ export class FezRenderer implements RendererController {
       group.add(coreMesh, wireMesh);
       group.renderOrder = 11;
       this.entityDisposables.push(mat, wireMat);
-      return { id: e.id, object: group, kind: 'cube3d', coreMesh, wireMesh };
+      return {
+        id: e.id,
+        object: group,
+        kind: 'cube3d',
+        coreMesh,
+        coreMat: mat,
+        wireMesh,
+        wireMat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
     }
 
-    // 2. 3D Carryable Crates & Interactive Mechanical Blocks
+    // 2. 3D Carryable Crates
     if (e.type === 'PickupCrate' || e.type === 'HeavyCrate') {
       const mat = new THREE.MeshBasicMaterial({
         color: e.type === 'HeavyCrate' ? 0x626f82 : 0xc98b4e,
@@ -692,31 +1054,581 @@ export class FezRenderer implements RendererController {
       wireMesh.scale.set(s * 1.01, s * 1.01, s * 1.01);
       group.add(coreMesh, wireMesh);
       this.entityDisposables.push(mat, wireMat);
-      return { id: e.id, object: group, kind: 'crate3d', coreMesh, wireMesh };
+      return {
+        id: e.id,
+        object: group,
+        kind: 'crate3d',
+        coreMesh,
+        coreMat: mat,
+        wireMesh,
+        wireMat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
     }
 
+    // 3. WeightSwitch
     if (e.type === 'WeightSwitch') {
       const mat = new THREE.MeshBasicMaterial({ color: 0xffbe24 });
       const mesh = new THREE.Mesh(this.sharedCubeGeo, mat);
       mesh.scale.set(0.92, 0.22, 0.92);
       this.entityDisposables.push(mat);
-      return { id: e.id, object: mesh, kind: 'switch', coreMesh: mesh };
+      return {
+        id: e.id,
+        object: mesh,
+        kind: 'switch',
+        coreMesh: mesh,
+        coreMat: mat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
     }
 
+    // 4. SpinBlock: fades/rotates/pulses between solid glowing block (stateValue===1) and ghost wireframe (stateValue===0)
+    if (e.type === 'SpinBlock') {
+      const group = new THREE.Group();
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: 0xe89c38,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const accentMat = new THREE.MeshBasicMaterial({
+        color: 0xffe478,
+        transparent: true,
+        opacity: 0.88,
+        depthWrite: false,
+      });
+      const wireMat = new THREE.LineBasicMaterial({
+        color: 0xfff5b8,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const coreMesh = new THREE.Mesh(this.sharedCubeGeo, coreMat);
+      coreMesh.scale.set(0.96, 0.96, 0.96);
+      const accentMesh = new THREE.Mesh(this.sharedCubeGeo, accentMat);
+      accentMesh.scale.set(0.56, 0.56, 0.56);
+      const wireMesh = new THREE.LineSegments(this.sharedCubeEdges, wireMat);
+      wireMesh.scale.set(1.0, 1.0, 1.0);
+      group.add(coreMesh, accentMesh, wireMesh);
+      group.renderOrder = 9;
+      this.entityDisposables.push(coreMat, accentMat, wireMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'spinblock',
+        coreMesh,
+        coreMat,
+        accentMesh,
+        accentMat,
+        wireMesh,
+        wireMat,
+        animBlend: e.stateValue >= 1 ? 1 : 0,
+        currentAngle: 0,
+        initializedAngle: true,
+      };
+    }
+
+    // 5. CrumbleBlock: fractured stone/basalt cube that shakes while crumbling & vanishes when !active
+    if (e.type === 'CrumbleBlock') {
+      const group = new THREE.Group();
+      const coreMat = new THREE.MeshBasicMaterial({ color: 0x8f5b42 });
+      const accentMat = new THREE.MeshBasicMaterial({ color: 0x3b2116 });
+      const wireMat = new THREE.LineBasicMaterial({ color: 0xf0c082 });
+      const coreMesh = new THREE.Mesh(this.sharedCubeGeo, coreMat);
+      coreMesh.scale.set(0.98, 0.98, 0.98);
+      // Fracture crack seam bars across top & sides
+      const crack1 = new THREE.Mesh(this.sharedCubeGeo, accentMat);
+      crack1.scale.set(0.86, 0.08, 1.01);
+      crack1.position.y = 0.14;
+      const crack2 = new THREE.Mesh(this.sharedCubeGeo, accentMat);
+      crack2.scale.set(1.01, 0.08, 0.72);
+      crack2.position.y = -0.18;
+      const wireMesh = new THREE.LineSegments(this.sharedCubeEdges, wireMat);
+      wireMesh.scale.set(1.005, 1.005, 1.005);
+      group.add(coreMesh, crack1, crack2, wireMesh);
+      this.entityDisposables.push(coreMat, accentMat, wireMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'crumbleblock',
+        coreMesh,
+        coreMat,
+        accentMat,
+        wireMesh,
+        wireMat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
+    }
+
+    // 6. GeyserPlatform: buoyant wood/stone platform riding a bubbling vertical water column
+    if (e.type === 'GeyserPlatform') {
+      const group = new THREE.Group();
+      const deckMat = new THREE.MeshBasicMaterial({ color: 0xb88650 });
+      const trimMat = new THREE.MeshBasicMaterial({ color: 0x6e4f32 });
+      const colMat = new THREE.MeshBasicMaterial({
+        color: this.currentLiquidType === 'Sewer' ? 0x52c788 : 0x45d6f5,
+        transparent: true,
+        opacity: 0.68,
+        depthWrite: false,
+      });
+      const foamMat = new THREE.MeshBasicMaterial({
+        color: this.currentLiquidType === 'Sewer' ? 0xd2ffe2 : 0xe8fcff,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      });
+
+      const deck = new THREE.Mesh(this.sharedCubeGeo, deckMat);
+      deck.scale.set(1.18, 0.24, 1.18);
+      deck.position.y = 0.84;
+      const underside = new THREE.Mesh(this.sharedCubeGeo, trimMat);
+      underside.scale.set(0.96, 0.16, 0.96);
+      underside.position.y = 0.66;
+
+      // Vertical bubbling water jet column (dynamically scaled each frame)
+      const column = new THREE.Mesh(this.sharedCylinderGeo, colMat);
+      column.scale.set(0.62, 2.0, 0.62);
+      column.position.y = -0.4;
+
+      const topFoam = new THREE.Mesh(this.sharedCylinderGeo, foamMat);
+      topFoam.scale.set(0.92, 0.16, 0.92);
+      topFoam.position.y = 0.56;
+
+      const midBubble = new THREE.Mesh(this.sharedCylinderGeo, foamMat);
+      midBubble.scale.set(0.76, 0.14, 0.76);
+      midBubble.position.y = 0.0;
+
+      group.add(column, topFoam, midBubble, underside, deck);
+      group.renderOrder = 9;
+      this.entityDisposables.push(deckMat, trimMat, colMat, foamMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'geyser',
+        coreMesh: deck,
+        coreMat: deckMat,
+        extraMeshes: [column, topFoam, midBubble],
+        extraMats: [colMat, foamMat],
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
+    }
+
+    // 7. PivotPillar: sculpted rotary stone pillar with glowing cyan handles
+    if (e.type === 'PivotPillar') {
+      const group = new THREE.Group();
+      const baseMat = new THREE.MeshBasicMaterial({ color: 0x5c6678 });
+      const stoneMat = new THREE.MeshBasicMaterial({ color: 0x9aa6ba });
+      const capMat = new THREE.MeshBasicMaterial({ color: 0xd99b26 });
+      const handleMat = new THREE.MeshBasicMaterial({ color: 0x38f2ff });
+      const wireMat = new THREE.LineBasicMaterial({ color: 0x26324a });
+
+      const plinth = new THREE.Mesh(this.sharedCubeGeo, baseMat);
+      plinth.scale.set(1.06, 0.26, 1.06);
+      plinth.position.y = 0.13;
+      group.add(plinth);
+
+      const rotorGroup = new THREE.Group();
+      const shaft = new THREE.Mesh(this.sharedCubeGeo, stoneMat);
+      shaft.scale.set(0.68, 1.56, 0.68);
+      shaft.position.y = 1.04;
+      const shaftWire = new THREE.LineSegments(this.sharedCubeEdges, wireMat);
+      shaftWire.scale.set(0.69, 1.57, 0.69);
+      shaftWire.position.y = 1.04;
+
+      const cap = new THREE.Mesh(this.sharedCubeGeo, capMat);
+      cap.scale.set(0.84, 0.2, 0.84);
+      cap.position.y = 1.92;
+
+      // Crossed glowing cyan rotary push handles
+      const barX = new THREE.Mesh(this.sharedCubeGeo, handleMat);
+      barX.scale.set(1.56, 0.14, 0.16);
+      barX.position.y = 0.92;
+      const barZ = new THREE.Mesh(this.sharedCubeGeo, handleMat);
+      barZ.scale.set(0.16, 0.14, 1.56);
+      barZ.position.y = 0.92;
+
+      rotorGroup.add(shaft, shaftWire, cap, barX, barZ);
+      group.add(rotorGroup);
+      this.entityDisposables.push(baseMat, stoneMat, capMat, handleMat, wireMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'pivotpillar',
+        rotorGroup,
+        accentMat: handleMat,
+        animBlend: 0,
+        currentAngle: e.stateValue * (Math.PI * 0.5),
+        initializedAngle: true,
+      };
+    }
+
+    // 8. ValveWheel: crimson spoked industrial valve wheel rotating when turned
+    if (e.type === 'ValveWheel') {
+      const group = new THREE.Group();
+      const standMat = new THREE.MeshBasicMaterial({ color: 0x4b5763 });
+      const brassMat = new THREE.MeshBasicMaterial({ color: 0xffbe24 });
+      const wheelMat = new THREE.MeshBasicMaterial({ color: 0xe0283b });
+
+      const post = new THREE.Mesh(this.sharedCubeGeo, standMat);
+      post.scale.set(0.24, 0.85, 0.24);
+      post.position.y = 0.42;
+      const flange = new THREE.Mesh(this.sharedCubeGeo, brassMat);
+      flange.scale.set(0.36, 0.16, 0.36);
+      flange.position.y = 0.78;
+
+      const rotorGroup = new THREE.Group();
+      rotorGroup.position.set(0, 0.82, 0.22);
+      const rim = new THREE.Mesh(this.sharedTorusGeo, wheelMat);
+      const sp1 = new THREE.Mesh(this.sharedCubeGeo, wheelMat);
+      sp1.scale.set(0.86, 0.09, 0.06);
+      const sp2 = new THREE.Mesh(this.sharedCubeGeo, wheelMat);
+      sp2.scale.set(0.09, 0.86, 0.06);
+      const nut = new THREE.Mesh(this.sharedCubeGeo, brassMat);
+      nut.scale.set(0.18, 0.18, 0.14);
+      rotorGroup.add(rim, sp1, sp2, nut);
+
+      group.add(post, flange, rotorGroup);
+      group.rotation.y = faceToYaw(e.face);
+      this.entityDisposables.push(standMat, brassMat, wheelMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'valvewheel',
+        rotorGroup,
+        accentMat: wheelMat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: true,
+      };
+    }
+
+    // 9. Tombstone: carved slate monolith visibly rotating to e.face with glowing etched rune
+    if (e.type === 'Tombstone') {
+      const group = new THREE.Group();
+      const baseMat = new THREE.MeshBasicMaterial({ color: 0x363d52 });
+      const slateMat = new THREE.MeshBasicMaterial({ color: 0x525c78 });
+      const wireMat = new THREE.LineBasicMaterial({ color: 0x20263b });
+      const runeMat = new THREE.MeshBasicMaterial({ color: 0x4ef7ff });
+
+      const plinth = new THREE.Mesh(this.sharedCubeGeo, baseMat);
+      plinth.scale.set(1.04, 0.22, 0.78);
+      plinth.position.y = 0.11;
+      group.add(plinth);
+
+      const rotorGroup = new THREE.Group();
+      const slab = new THREE.Mesh(this.sharedCubeGeo, slateMat);
+      slab.scale.set(0.86, 1.32, 0.42);
+      slab.position.y = 0.88;
+      const arch = new THREE.Mesh(this.sharedCubeGeo, slateMat);
+      arch.scale.set(0.6, 0.26, 0.42);
+      arch.position.y = 1.66;
+      const slabWire = new THREE.LineSegments(this.sharedCubeEdges, wireMat);
+      slabWire.scale.set(0.87, 1.33, 0.43);
+      slabWire.position.y = 0.88;
+
+      // Etched glowing rune cross strictly on the monolith's front (+Z) face!
+      const runeV = new THREE.Mesh(this.sharedCubeGeo, runeMat);
+      runeV.scale.set(0.11, 0.76, 0.06);
+      runeV.position.set(0, 0.96, 0.22);
+      const runeH = new THREE.Mesh(this.sharedCubeGeo, runeMat);
+      runeH.scale.set(0.48, 0.11, 0.06);
+      runeH.position.set(0, 1.12, 0.22);
+
+      rotorGroup.add(slab, arch, slabWire, runeV, runeH);
+      group.add(rotorGroup);
+      this.entityDisposables.push(baseMat, slateMat, wireMat, runeMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'tombstone',
+        rotorGroup,
+        accentMat: runeMat,
+        animBlend: 0,
+        currentAngle: faceToYaw(e.face),
+        initializedAngle: true,
+      };
+    }
+
+    // 10. ClockHand: 4 color-coded rotating clock hands mounted on a clock face
+    if (e.type === 'ClockHand') {
+      const group = new THREE.Group();
+      const dialMat = new THREE.MeshBasicMaterial({ color: 0x1b2342 });
+      const bezelMat = new THREE.MeshBasicMaterial({ color: 0xc99636 });
+      const handKind = e.clockHandKind ?? 'second';
+      const handCol =
+        handKind === 'second'
+          ? 0xff3b4e
+          : handKind === 'minute'
+            ? 0x38a8ff
+            : handKind === 'hour'
+              ? 0x3ce675
+              : 0xd9c26c;
+      const handLen =
+        handKind === 'second'
+          ? 0.66
+          : handKind === 'minute'
+            ? 0.56
+            : handKind === 'hour'
+              ? 0.44
+              : 0.5;
+      const handW = handKind === 'second' ? 0.06 : handKind === 'hour' ? 0.11 : 0.085;
+      const handMat = new THREE.MeshBasicMaterial({ color: handCol });
+      const tipMat = new THREE.MeshBasicMaterial({
+        color: handKind === 'day' ? 0xaeb8c7 : 0xfff8cc,
+      });
+
+      const bezel = new THREE.Mesh(this.sharedCubeGeo, bezelMat);
+      bezel.scale.set(1.56, 1.56, 0.12);
+      const facePlate = new THREE.Mesh(this.sharedCubeGeo, dialMat);
+      facePlate.scale.set(1.36, 1.36, 0.14);
+
+      const rotorGroup = new THREE.Group();
+      rotorGroup.position.set(0, 0, 0.11);
+      const handBlade = new THREE.Mesh(this.sharedCubeGeo, handMat);
+      handBlade.scale.set(handW, handLen, 0.06);
+      handBlade.position.y = handLen * 0.42;
+      const handTip = new THREE.Mesh(this.sharedCubeGeo, tipMat);
+      handTip.scale.set(handW * 1.55, 0.12, 0.07);
+      handTip.position.y = handLen * 0.86;
+      rotorGroup.add(handBlade, handTip);
+
+      const pin = new THREE.Mesh(this.sharedCubeGeo, bezelMat);
+      pin.scale.set(0.18, 0.18, 0.18);
+      pin.position.z = 0.1;
+
+      group.add(bezel, facePlate, rotorGroup, pin);
+      group.rotation.y = faceToYaw(e.face);
+      this.entityDisposables.push(dialMat, bezelMat, handMat, tipMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'clockhand',
+        rotorGroup,
+        coreMat: bezelMat,
+        accentMat: handMat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: true,
+      };
+    }
+
+    // 11. DestructibleWall: cracked brickwork cube that vanishes on explosion
+    if (e.type === 'DestructibleWall') {
+      const group = new THREE.Group();
+      const brickMat = new THREE.MeshBasicMaterial({ color: 0xb85538 });
+      const crackMat = new THREE.MeshBasicMaterial({ color: 0x2b120e });
+      const emberMat = new THREE.MeshBasicMaterial({ color: 0xffc857 });
+      const wireMat = new THREE.LineBasicMaterial({ color: 0xffd27a });
+
+      const cube = new THREE.Mesh(this.sharedCubeGeo, brickMat);
+      cube.scale.set(1.015, 1.015, 1.015);
+      const fissureA = new THREE.Mesh(this.sharedCubeGeo, crackMat);
+      fissureA.scale.set(1.03, 0.11, 0.24);
+      fissureA.rotation.z = 0.42;
+      const fissureB = new THREE.Mesh(this.sharedCubeGeo, crackMat);
+      fissureB.scale.set(0.24, 0.11, 1.03);
+      fissureB.rotation.x = -0.42;
+      const coreGlow = new THREE.Mesh(this.sharedCubeGeo, emberMat);
+      coreGlow.scale.set(0.18, 0.18, 1.035);
+      const wire = new THREE.LineSegments(this.sharedCubeEdges, wireMat);
+      wire.scale.set(1.02, 1.02, 1.02);
+
+      group.add(cube, fissureA, fissureB, coreGlow, wire);
+      this.entityDisposables.push(brickMat, crackMat, emberMat, wireMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'destructiblewall',
+        coreMesh: cube,
+        coreMat: brickMat,
+        wireMesh: wire,
+        wireMat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
+    }
+
+    // 12. HeartAltar: lights up 1..3 floating glowing ruby Heart Cubes above altar
+    if (e.type === 'HeartAltar') {
+      const group = new THREE.Group();
+      const hearts: THREE.Object3D[] = [];
+      const heartMats: THREE.MeshBasicMaterial[] = [];
+
+      const rubyWireMat = new THREE.LineBasicMaterial({ color: 0xffc4d6 });
+      this.entityDisposables.push(rubyWireMat);
+
+      const offsets = [-0.85, 0, 0.85];
+      for (let h = 0; h < 3; h++) {
+        const hGroup = new THREE.Group();
+        hGroup.position.set(offsets[h], 1.75, 0);
+        const hMat = new THREE.MeshBasicMaterial({ color: 0xff245b });
+        const innerMat = new THREE.MeshBasicMaterial({
+          color: 0xff85a8,
+          transparent: true,
+          opacity: 0.72,
+        });
+        const outer = new THREE.Mesh(this.sharedCubeGeo, hMat);
+        outer.scale.set(0.46, 0.46, 0.46);
+        const inner = new THREE.Mesh(this.sharedCubeGeo, innerMat);
+        inner.scale.set(0.26, 0.26, 0.26);
+        const wire = new THREE.LineSegments(this.sharedCubeEdges, rubyWireMat);
+        wire.scale.set(0.52, 0.52, 0.52);
+        hGroup.add(outer, inner, wire);
+        hGroup.visible = false;
+        hGroup.renderOrder = 12;
+        group.add(hGroup);
+        hearts.push(hGroup);
+        heartMats.push(hMat);
+        this.entityDisposables.push(hMat, innerMat);
+      }
+
+      return {
+        id: e.id,
+        object: group,
+        kind: 'heartaltar',
+        extraMeshes: hearts,
+        extraMats: heartMats,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
+    }
+
+    // 13. BlackHole: glitchy pulsing dark-violet tear cube with magenta/cyan scanline jitter
     if (e.type === 'BlackHole') {
       const group = new THREE.Group();
-      const mat = new THREE.MeshBasicMaterial({ color: 0x090512 });
-      const wireMat = new THREE.LineBasicMaterial({ color: 0xff4fd8 });
-      const coreMesh = new THREE.Mesh(this.sharedCubeGeo, mat);
-      coreMesh.scale.set(0.9, 0.9, 0.9);
+      const coreMat = new THREE.MeshBasicMaterial({ color: 0x100524 });
+      const wireMat = new THREE.LineBasicMaterial({ color: 0xff33cc });
+      const wireMat2 = new THREE.LineBasicMaterial({ color: 0x38f2ff });
+      const scanMat1 = new THREE.MeshBasicMaterial({ color: 0xff33cc, transparent: true, opacity: 0.85 });
+      const scanMat2 = new THREE.MeshBasicMaterial({ color: 0x38f2ff, transparent: true, opacity: 0.85 });
+
+      const coreMesh = new THREE.Mesh(this.sharedCubeGeo, coreMat);
+      coreMesh.scale.set(0.92, 0.92, 0.92);
       const wireMesh = new THREE.LineSegments(this.sharedCubeEdges, wireMat);
-      wireMesh.scale.set(1.02, 1.02, 1.02);
-      group.add(coreMesh, wireMesh);
-      this.entityDisposables.push(mat, wireMat);
-      return { id: e.id, object: group, kind: 'blackhole', coreMesh, wireMesh };
+      wireMesh.scale.set(1.04, 1.04, 1.04);
+      const wireMesh2 = new THREE.LineSegments(this.sharedCubeEdges, wireMat2);
+      wireMesh2.scale.set(1.12, 0.96, 1.12);
+
+      const scan1 = new THREE.Mesh(this.sharedCubeGeo, scanMat1);
+      scan1.scale.set(1.22, 0.08, 1.02);
+      const scan2 = new THREE.Mesh(this.sharedCubeGeo, scanMat2);
+      scan2.scale.set(1.18, 0.06, 1.04);
+
+      group.add(coreMesh, wireMesh, wireMesh2, scan1, scan2);
+      group.renderOrder = 12;
+      this.entityDisposables.push(coreMat, wireMat, wireMat2, scanMat1, scanMat2);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'blackhole',
+        coreMesh,
+        coreMat,
+        wireMesh,
+        wireMat,
+        wireMesh2,
+        wireMat2,
+        extraMeshes: [scan1, scan2],
+        extraMats: [scanMat1, scanMat2],
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
     }
 
-    // 3. Pixel-Art Billboard Entity Sprites
+    // 14. CodeMachine / TetrominoObelisk: glowing pulsing tetromino monolith column
+    if (e.type === 'CodeMachine' || e.type === 'TetrominoObelisk') {
+      const group = new THREE.Group();
+      const stoneMat = new THREE.MeshBasicMaterial({ color: 0x1e2847 });
+      const goldMat = new THREE.MeshBasicMaterial({ color: 0xc99636 });
+      const wireMat = new THREE.LineBasicMaterial({
+        color: 0x38f2ff,
+        transparent: true,
+        opacity: 0.72,
+      });
+
+      const base = new THREE.Mesh(this.sharedCubeGeo, goldMat);
+      base.scale.set(0.98, 0.24, 0.98);
+      base.position.y = 0.12;
+      const shaft = new THREE.Mesh(this.sharedCubeGeo, stoneMat);
+      shaft.scale.set(0.76, 2.24, 0.76);
+      shaft.position.y = 1.36;
+      const cap = new THREE.Mesh(this.sharedCubeGeo, goldMat);
+      cap.scale.set(0.56, 0.26, 0.56);
+      cap.position.y = 2.6;
+      const wire = new THREE.LineSegments(this.sharedCubeEdges, wireMat);
+      wire.scale.set(0.84, 2.34, 0.84);
+      wire.position.y = 1.36;
+
+      group.add(base, shaft, cap, wire);
+
+      const glyphMeshes: THREE.Object3D[] = [];
+      const glyphMats: THREE.MeshBasicMaterial[] = [];
+      for (let g = 0; g < 4; g++) {
+        const gMat = new THREE.MeshBasicMaterial({ color: 0x38f2ff });
+        const bar = new THREE.Mesh(this.sharedCubeGeo, gMat);
+        bar.scale.set(g % 2 === 0 ? 0.44 : 0.32, 0.16, 0.82);
+        bar.position.set(g % 2 === 0 ? -0.06 : 0.06, 0.65 + g * 0.44, 0);
+        group.add(bar);
+        glyphMeshes.push(bar);
+        glyphMats.push(gMat);
+        this.entityDisposables.push(gMat);
+      }
+
+      this.entityDisposables.push(stoneMat, goldMat, wireMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'codemachine',
+        wireMesh: wire,
+        wireMat,
+        extraMeshes: glyphMeshes,
+        extraMats: glyphMats,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
+    }
+
+    // 15. Telescope entity: brass observatory telescope on tripod
+    if (e.type === 'Telescope') {
+      const group = new THREE.Group();
+      const standMat = new THREE.MeshBasicMaterial({ color: 0x4b5763 });
+      const brassMat = new THREE.MeshBasicMaterial({ color: 0xe6b43c });
+      const lensMat = new THREE.MeshBasicMaterial({ color: 0x5ef2ff });
+
+      const leg = new THREE.Mesh(this.sharedCubeGeo, standMat);
+      leg.scale.set(0.2, 0.88, 0.2);
+      leg.position.y = 0.44;
+      const tube = new THREE.Mesh(this.sharedCylinderGeo, brassMat);
+      tube.scale.set(0.24, 1.05, 0.24);
+      tube.rotation.z = -Math.PI * 0.36;
+      tube.position.set(0.08, 1.02, 0);
+      const lens = new THREE.Mesh(this.sharedCubeGeo, lensMat);
+      lens.scale.set(0.18, 0.18, 0.18);
+      lens.position.set(0.55, 1.24, 0);
+      group.add(leg, tube, lens);
+      group.rotation.y = faceToYaw(e.face);
+      this.entityDisposables.push(standMat, brassMat, lensMat);
+      return {
+        id: e.id,
+        object: group,
+        kind: 'telescope',
+        accentMat: lensMat,
+        animBlend: 0,
+        currentAngle: 0,
+        initializedAngle: false,
+      };
+    }
+
+    // 16. Pixel-Art Billboard Entity Sprites
     const spriteKey = this.resolveEntitySpriteKey(e, 0);
     if (!spriteKey) return null;
 
@@ -728,7 +1640,15 @@ export class FezRenderer implements RendererController {
     mesh.scale.set(scale, scale, 1);
     mesh.renderOrder = 10;
     this.entityDisposables.push(sprMat);
-    return { id: e.id, object: mesh, kind: 'sprite', spriteMat: sprMat };
+    return {
+      id: e.id,
+      object: mesh,
+      kind: 'sprite',
+      spriteMat: sprMat,
+      animBlend: 0,
+      currentAngle: 0,
+      initializedAngle: false,
+    };
   }
 
   private resolveEntitySpriteKey(e: RuntimeEntity, time: number): EntitySpriteKey | null {
@@ -898,10 +1818,10 @@ export class FezRenderer implements RendererController {
   }
 
   // ==========================================================================
-  // EVENTS -> PARTICLE BURSTS
+  // EVENTS -> PARTICLE BURSTS & MECHANICAL IMPULSES
   // ==========================================================================
 
-  handleEvents(events: readonly SimEvent[], _state: SimState): void {
+  handleEvents(events: readonly SimEvent[], state: SimState): void {
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       switch (ev.type) {
@@ -923,11 +1843,20 @@ export class FezRenderer implements RendererController {
         case 'collect_key':
         case 'collect_artifact':
         case 'collect_heart':
+        case 'find_owl':
           this.particles.spawnBurst('sparkle', ev.pos, 22, 1.45);
           break;
         case 'bell_hit':
           this.bellSwingAmplitude = Math.min(0.45, this.bellSwingAmplitude + 0.34);
           this.particles.spawnBurst('anticube', ev.pos, 20, 1.4);
+          break;
+        case 'valve_turn':
+          this.valveSpinImpulse = Math.min(8.0, this.valveSpinImpulse + 4.5);
+          this.particles.spawnBurst('splash', ev.pos, 14, 1.15);
+          break;
+        case 'pivot_turn':
+          this.particles.spawnBurst('dust', ev.pos, 10, 1.1);
+          this.particles.spawnBurst('anticube', ev.pos, 12, 1.15);
           break;
         case 'collect_anticube':
         case 'puzzle_solved':
@@ -942,6 +1871,10 @@ export class FezRenderer implements RendererController {
           break;
         case 'bouncer_launch':
           this.particles.spawnBurst('sparkle', ev.pos, 8, 0.8);
+          break;
+        case 'ending_trigger':
+          this.particles.spawnBurst('sparkle', state.player.pos, 28, 1.8);
+          this.particles.spawnBurst('anticube', state.player.pos, 28, 1.8);
           break;
         default:
           break;
@@ -971,24 +1904,46 @@ export class FezRenderer implements RendererController {
     const alpha = settings.classic60HzSnap ? 1.0 : Math.max(0, Math.min(1, interpAlpha));
     this.updateLighting(state, dtSec);
 
-    // 1. Update animated ArtObject parts (windmill blades, warp rings, orrery)
+    const smoothK = 1 - Math.exp(-10 * Math.min(0.05, Math.max(0, dtSec)));
+
+    // 1. Update animated ArtObject parts (windmill blades/gears, warp/stargate rings, orrery, clock hands, bell, pivots)
     if (this.levelVisuals) {
       const parts = this.levelVisuals.animatedParts;
       for (let i = 0; i < parts.length; i++) {
         const p = parts[i];
         if (p.kind === 'windmill_blades') {
           p.mesh.rotation.z -= dtSec * p.speed;
+        } else if (p.kind === 'windmill_gear') {
+          p.mesh.rotation.z += dtSec * p.speed;
         } else if (p.kind === 'warp_ring') {
           p.mesh.rotation.z += dtSec * p.speed;
           const sc = 0.96 + 0.06 * Math.sin(this.elapsedTime * 3.0);
           p.mesh.scale.set(sc, sc, 1);
+        } else if (p.kind === 'stargate_ring') {
+          p.mesh.rotation.z += dtSec * p.speed;
+          const sc = 0.97 + 0.045 * Math.sin(this.elapsedTime * 2.6 + (p.speed > 0 ? 0 : Math.PI));
+          p.mesh.scale.set(sc, sc, 1);
         } else if (p.kind === 'orrery_ring') {
           p.mesh.rotation.x += dtSec * p.speed * 0.7;
           p.mesh.rotation.y += dtSec * p.speed;
+        } else if (p.kind === 'clock_hand') {
+          const solved = p.clockHandKind ? state.puzzleState.clockHandsSolved[p.clockHandKind] : false;
+          if (solved) {
+            p.mesh.rotation.z = shortestAngleLerp(p.mesh.rotation.z, 0, smoothK);
+          } else {
+            p.mesh.rotation.z -= dtSec * p.speed;
+          }
         } else if (p.kind === 'bell_swing') {
           const swing = Math.sin(this.elapsedTime * 7.5) * this.bellSwingAmplitude;
           p.mesh.rotation.z = swing;
           p.mesh.rotation.x = swing * 0.35;
+        } else if (p.kind === 'pivot_art' && p.pivotGroupId) {
+          const targetSteps = state.puzzleState.pivotAngles[p.pivotGroupId] ?? 0;
+          const targetAngle = targetSteps * (Math.PI * 0.5);
+          const curAngle = this.pivotDisplayAngles.get(p.pivotGroupId) ?? targetAngle;
+          const nextAngle = shortestAngleLerp(curAngle, targetAngle, smoothK);
+          this.pivotDisplayAngles.set(p.pivotGroupId, nextAngle);
+          p.mesh.rotation.y = (p.baseYaw ?? 0) + nextAngle;
         }
       }
     }
@@ -997,10 +1952,16 @@ export class FezRenderer implements RendererController {
     } else {
       this.bellSwingAmplitude = 0;
     }
+    if (this.valveSpinImpulse > 0.001) {
+      this.valveSpinImpulse *= Math.exp(-3.4 * dtSec);
+    } else {
+      this.valveSpinImpulse = 0;
+    }
 
-    // 2. Sync water level (e.g. Sewer Valve raises/lowers water)
+    // 2. Sync water level (e.g. Sewer Valve raises/lowers water smoothly)
+    const waterSurfaceY = level.liquidHeight + state.puzzleState.sewerWaterOffset;
     if (this.waterMesh && level.liquidType !== 'None') {
-      this.waterMesh.position.y = level.liquidHeight + state.puzzleState.sewerWaterOffset;
+      this.waterMesh.position.y += (waterSurfaceY - this.waterMesh.position.y) * Math.min(1, dtSec * 6.5);
     }
 
     // 3. Interpolate Protagonist position & snap cleanly to trixel grid in steady ortho view
@@ -1012,7 +1973,7 @@ export class FezRenderer implements RendererController {
     const snap = settings.scaleMode === 'pixel_perfect' ? FEZ_CONSTANTS.TRIXEL_SIZE : 0;
     const snapVal = (v: number): number => (snap > 0 ? Math.round(v / snap) * snap : v);
 
-    // Bottom-center convention (#6/#7): player.pos.y is feet! Sprite height is 1.575 -> center at py + 0.76
+    // Bottom-center convention (#6/#7): player.pos.y is feet! Sprite height is 1.575 -> center at py + 0.74
     const heroX = snapVal(px);
     const heroY = snapVal(py) + 0.74;
     const heroZ = snapVal(pz);
@@ -1029,7 +1990,7 @@ export class FezRenderer implements RendererController {
     this.playerMesh.rotation.set(0, yaw, 0);
     this.playerMesh.visible = !state.firstPerson.active;
 
-    // Behind-wall Silhouette Cutout clone (active ONLY when truly behind a foreground block so doors/posts never darken hero!)
+    // Behind-wall Silhouette Cutout clone (gated strictly on state.player.inBackground!)
     (this.silhouetteMat.uniforms.uUvRect.value as THREE.Vector4).set(pUv.u0, pUv.v0, pUv.u1, pUv.v1);
     this.silhouetteMat.uniforms.uFlipX.value = flipX;
     this.silhouetteMesh.position.set(heroX, heroY, heroZ);
@@ -1052,20 +2013,27 @@ export class FezRenderer implements RendererController {
       -this.elapsedTime * 0.92,
       this.elapsedTime * 0.85,
     );
-    // Iridescent color shimmer
     const hue = (0.52 + Math.sin(this.elapsedTime * 0.65) * 0.18 + 1.0) % 1.0;
     this.dotVisual.outerMat.color.setHSL(hue, 0.95, 0.68);
     this.dotVisual.innerWireMat.color.setHSL((hue + 0.33) % 1.0, 0.95, 0.72);
     this.dotVisual.group.visible = !state.firstPerson.active;
 
-    // 5. Sync Runtime Entities
+    // 5. Sync ALL Runtime Entities (Wave 1 + Wave 2 Dynamic Puzzle Actors, zero allocations!)
     this.ensureEntityVisuals(state.entities);
     for (let i = 0; i < state.entities.length; i++) {
       const e = state.entities[i];
       const slot = this.entitySlots.get(e.id);
       if (!slot) continue;
 
-      const visible = e.active && !e.collected;
+      // SpinBlock stays visible as ghost wireframe even if active toggles; DestructibleWall hides on stateValue > 0
+      let visible: boolean;
+      if (slot.kind === 'spinblock') {
+        visible = !e.collected;
+      } else if (slot.kind === 'destructiblewall') {
+        visible = e.active && !e.collected && e.stateValue === 0;
+      } else {
+        visible = e.active && !e.collected;
+      }
       slot.object.visible = visible;
       if (!visible) continue;
 
@@ -1073,37 +2041,277 @@ export class FezRenderer implements RendererController {
       const ey = THREE.MathUtils.lerp(e.prevPos.y, e.pos.y, alpha);
       const ez = THREE.MathUtils.lerp(e.prevPos.z, e.pos.z, alpha);
 
-      if (slot.kind === 'cube3d') {
-        const hover = 0.58 + Math.sin(this.elapsedTime * 3.1 + e.phaseOffset) * 0.14;
-        slot.object.position.set(ex, ey + hover, ez);
-        slot.object.rotation.set(
-          this.elapsedTime * 0.85 + e.phaseOffset,
-          this.elapsedTime * 1.45 + e.phaseOffset,
-          0,
-        );
-      } else if (slot.kind === 'crate3d') {
-        slot.object.position.set(ex, ey + 0.42, ez);
-      } else if (slot.kind === 'switch') {
-        const depressed = e.stateValue > 0 ? 0.04 : 0.11;
-        slot.object.position.set(ex, ey + depressed, ez);
-      } else if (slot.kind === 'blackhole') {
-        slot.object.position.set(ex, ey + 0.65, ez);
-        slot.object.rotation.set(this.elapsedTime * 1.2, this.elapsedTime * 1.8, 0);
-      } else if (slot.kind === 'sprite' && slot.spriteMat) {
-        const key = this.resolveEntitySpriteKey(e, this.elapsedTime);
-        if (key) {
-          const uv = this.sprites.getEntityUV(key);
-          (slot.spriteMat.uniforms.uUvRect.value as THREE.Vector4).set(uv.u0, uv.v0, uv.u1, uv.v1);
+      switch (slot.kind) {
+        case 'cube3d': {
+          const hover = 0.58 + Math.sin(this.elapsedTime * 3.1 + e.phaseOffset) * 0.14;
+          slot.object.position.set(ex, ey + hover, ez);
+          slot.object.rotation.set(
+            this.elapsedTime * 0.85 + e.phaseOffset,
+            this.elapsedTime * 1.45 + e.phaseOffset,
+            0,
+          );
+          break;
         }
-        const yOff = e.type === 'Bell' ? 0.85 : e.type === 'Villager' ? 0.62 : 0.52;
-        slot.object.position.set(ex, ey + yOff, ez);
-        slot.object.rotation.set(0, yaw, 0);
+
+        case 'crate3d': {
+          slot.object.position.set(ex, ey + 0.42, ez);
+          break;
+        }
+
+        case 'switch': {
+          const depressed = e.stateValue > 0 ? 0.04 : 0.11;
+          slot.object.position.set(ex, ey + depressed, ez);
+          if (slot.coreMat) {
+            slot.coreMat.color.setHex(e.stateValue > 0 ? 0x38f2ff : 0xffbe24);
+          }
+          break;
+        }
+
+        case 'spinblock': {
+          const isSolid = e.active && e.stateValue >= 1;
+          const target = isSolid ? 1 : 0;
+          slot.animBlend += (target - slot.animBlend) * Math.min(1, dtSec * 10);
+          const b = slot.animBlend;
+          const pulse = 0.5 + 0.5 * Math.sin(this.elapsedTime * 5.2 + e.phaseOffset);
+
+          slot.object.position.set(ex, ey + 0.5, ez);
+          // Smooth 90° spin flip during solid <-> ghost phase transition
+          slot.object.rotation.set(0, (1 - b) * Math.PI * 0.5, 0);
+
+          if (slot.coreMat) {
+            slot.coreMat.opacity = THREE.MathUtils.lerp(0.08 + 0.04 * pulse, 0.96, b);
+            slot.coreMat.depthWrite = b > 0.55;
+            slot.coreMat.color.setHex(b > 0.5 ? 0xe89c38 : 0x2a88c9);
+          }
+          if (slot.accentMat && slot.accentMesh) {
+            slot.accentMat.opacity = THREE.MathUtils.lerp(0.14 + 0.14 * pulse, 0.85, b);
+            const asc = THREE.MathUtils.lerp(0.45 + 0.08 * pulse, 0.62, b);
+            slot.accentMesh.scale.set(asc, asc, asc);
+            slot.accentMesh.rotation.y = this.elapsedTime * (isSolid ? 0.8 : 2.6);
+          }
+          if (slot.wireMat) {
+            slot.wireMat.color.setHex(b > 0.5 ? 0xfff5b8 : 0x38f2ff);
+            slot.wireMat.opacity = THREE.MathUtils.lerp(0.62 + 0.3 * pulse, 0.96, b);
+          }
+          break;
+        }
+
+        case 'crumbleblock': {
+          const crumbling = e.timer > 0 || e.stateValue > 0;
+          let jx = 0;
+          let jy = 0;
+          let jz = 0;
+          let sc = 1.0;
+          if (crumbling) {
+            jx = Math.sin(this.elapsedTime * 68 + e.phaseOffset) * 0.085;
+            jy = Math.sin(this.elapsedTime * 54 + e.phaseOffset) * 0.032;
+            jz = Math.cos(this.elapsedTime * 77 + e.phaseOffset) * 0.085;
+            sc = 0.96 + 0.04 * Math.sin(this.elapsedTime * 42);
+            if (slot.coreMat) slot.coreMat.color.setHex(0xc96b40);
+          } else {
+            if (slot.coreMat) slot.coreMat.color.setHex(0x8f5b42);
+          }
+          slot.object.position.set(ex + jx, ey + 0.5 + jy, ez + jz);
+          slot.object.scale.set(sc, sc, sc);
+          break;
+        }
+
+        case 'geyser': {
+          const bob = Math.sin(this.elapsedTime * 4.4 + e.phaseOffset) * 0.035;
+          slot.object.position.set(ex, ey + bob, ez);
+          if (slot.extraMeshes && slot.extraMeshes.length >= 3) {
+            const baseY = Math.min(waterSurfaceY - 0.5, e.homePos.y - 1.2);
+            const colH = Math.max(0.4, ey + 0.6 - baseY);
+            const colMesh = slot.extraMeshes[0];
+            const topFoam = slot.extraMeshes[1];
+            const midBubble = slot.extraMeshes[2];
+            const pulseW = 0.56 + 0.08 * Math.sin(this.elapsedTime * 8.5 + e.phaseOffset);
+            colMesh.scale.set(pulseW, colH, pulseW);
+            colMesh.position.y = 0.6 - colH * 0.5;
+            const foamSc = 0.88 + 0.14 * Math.sin(this.elapsedTime * 11.0 + e.phaseOffset);
+            topFoam.scale.set(foamSc, 0.16, foamSc);
+            topFoam.position.y = 0.56;
+            // Rising bubble ring cycling up the water column
+            const bubbleFrac = ((this.elapsedTime * 1.2 + e.phaseOffset) % 1 + 1) % 1;
+            midBubble.position.y = 0.56 - (1 - bubbleFrac) * colH;
+            const bSc = 0.68 + 0.16 * Math.sin(bubbleFrac * Math.PI);
+            midBubble.scale.set(bSc, 0.14, bSc);
+          }
+          break;
+        }
+
+        case 'pivotpillar': {
+          slot.object.position.set(ex, ey, ez);
+          const steps =
+            e.pivotGroupId && state.puzzleState.pivotAngles[e.pivotGroupId] !== undefined
+              ? state.puzzleState.pivotAngles[e.pivotGroupId]
+              : e.stateValue;
+          const targetAngle = steps * (Math.PI * 0.5);
+          slot.currentAngle = shortestAngleLerp(slot.currentAngle, targetAngle, smoothK);
+          if (slot.rotorGroup) {
+            slot.rotorGroup.rotation.y = slot.currentAngle;
+          }
+          if (slot.accentMat) {
+            const p = 0.5 + 0.5 * Math.sin(this.elapsedTime * 4.0 + e.phaseOffset);
+            slot.accentMat.color.setRGB(0.22 + 0.18 * p, 0.92 + 0.08 * p, 1.0);
+          }
+          break;
+        }
+
+        case 'valvewheel': {
+          slot.object.position.set(ex, ey, ez);
+          const targetAngle =
+            e.stateValue * Math.PI * 1.5 + state.puzzleState.sewerWaterOffset * 1.4;
+          slot.currentAngle += (targetAngle - slot.currentAngle) * smoothK + this.valveSpinImpulse * dtSec;
+          if (slot.rotorGroup) {
+            slot.rotorGroup.rotation.z = -slot.currentAngle;
+          }
+          break;
+        }
+
+        case 'tombstone': {
+          slot.object.position.set(ex, ey, ez);
+          const activeFace = state.puzzleState.tombstoneFaces[e.id] ?? e.face;
+          const targetYaw = faceToYaw(activeFace);
+          slot.currentAngle = shortestAngleLerp(slot.currentAngle, targetYaw, smoothK);
+          if (slot.rotorGroup) {
+            slot.rotorGroup.rotation.y = slot.currentAngle;
+          }
+          if (slot.accentMat) {
+            const aligned = e.opened || (e.targetFace !== undefined && activeFace === e.targetFace);
+            const p = 0.5 + 0.5 * Math.sin(this.elapsedTime * 3.6 + e.phaseOffset);
+            if (aligned) {
+              slot.accentMat.color.setRGB(1.0, 0.74 + 0.18 * p, 0.16 + 0.18 * p);
+            } else {
+              slot.accentMat.color.setRGB(0.26 + 0.15 * p, 0.88 + 0.12 * p, 1.0);
+            }
+          }
+          break;
+        }
+
+        case 'clockhand': {
+          slot.object.position.set(ex, ey + 0.85, ez);
+          slot.object.rotation.y = faceToYaw(e.face);
+          const kind = e.clockHandKind ?? 'second';
+          const solved = e.opened || e.stateValue > 0 || Boolean(state.puzzleState.clockHandsSolved[kind]);
+          if (slot.rotorGroup) {
+            if (solved) {
+              slot.rotorGroup.rotation.z = shortestAngleLerp(slot.rotorGroup.rotation.z, 0, smoothK);
+            } else {
+              const rate =
+                kind === 'second' ? 1.8 : kind === 'minute' ? 0.55 : kind === 'hour' ? 0.18 : 0.06;
+              slot.rotorGroup.rotation.z = -(this.elapsedTime * rate + e.phaseOffset);
+            }
+          }
+          if (slot.coreMat) {
+            slot.coreMat.color.setHex(solved ? 0xffdf5e : 0xb88630);
+          }
+          break;
+        }
+
+        case 'destructiblewall': {
+          slot.object.position.set(ex, ey + 0.5, ez);
+          break;
+        }
+
+        case 'heartaltar': {
+          slot.object.position.set(ex, ey, ez);
+          const litCount = Math.max(
+            0,
+            Math.min(3, Math.max(state.puzzleState.heartAltarLit, e.stateValue)),
+          );
+          if (slot.extraMeshes) {
+            for (let h = 0; h < slot.extraMeshes.length; h++) {
+              const heart = slot.extraMeshes[h];
+              const isLit = h < litCount;
+              heart.visible = isLit;
+              if (isLit) {
+                heart.position.y = 1.75 + Math.sin(this.elapsedTime * 2.8 + h * 1.45) * 0.15;
+                heart.rotation.set(
+                  this.elapsedTime * 0.9 + h * 0.8,
+                  this.elapsedTime * 1.65 + h * 1.1,
+                  0,
+                );
+              }
+            }
+          }
+          break;
+        }
+
+        case 'blackhole': {
+          const glitchStep = Math.floor(this.elapsedTime * 18 + e.phaseOffset * 10);
+          const gx = Math.sin(glitchStep * 12.9898) * 0.06;
+          const gy = Math.cos(glitchStep * 78.233) * 0.05;
+          const pulse = 0.94 + 0.1 * Math.sin(this.elapsedTime * 6.5 + e.phaseOffset);
+          slot.object.position.set(ex + gx * 0.5, ey + 0.65 + gy * 0.5, ez);
+          slot.object.rotation.set(this.elapsedTime * 1.1, this.elapsedTime * 1.7, 0);
+          slot.object.scale.set(pulse, pulse, pulse);
+          if (slot.wireMesh) {
+            slot.wireMesh.position.set(gx, gy, 0);
+          }
+          if (slot.wireMesh2) {
+            slot.wireMesh2.position.set(-gx * 1.2, -gy * 1.2, 0);
+          }
+          if (slot.extraMeshes && slot.extraMeshes.length >= 2) {
+            const s1 = slot.extraMeshes[0];
+            const s2 = slot.extraMeshes[1];
+            s1.position.set(gx * 1.6, Math.sin(glitchStep * 3.7) * 0.42, 0);
+            s2.position.set(-gx * 1.4, Math.cos(glitchStep * 5.3) * 0.42, 0);
+            s1.visible = (glitchStep % 3) !== 0;
+            s2.visible = (glitchStep % 4) !== 1;
+          }
+          break;
+        }
+
+        case 'codemachine': {
+          slot.object.position.set(ex, ey, ez);
+          const solved = e.opened || e.stateValue > 0;
+          if (slot.wireMat) {
+            slot.wireMat.color.setHex(solved ? 0xffbe24 : 0x38f2ff);
+          }
+          if (slot.extraMats) {
+            for (let g = 0; g < slot.extraMats.length; g++) {
+              const wave = 0.5 + 0.5 * Math.sin(this.elapsedTime * 4.2 - g * 0.85 + e.phaseOffset);
+              if (solved) {
+                slot.extraMats[g].color.setRGB(1.0, 0.72 + 0.24 * wave, 0.16 + 0.3 * wave);
+              } else {
+                slot.extraMats[g].color.setRGB(0.18 + 0.35 * wave, 0.78 + 0.22 * wave, 1.0);
+              }
+            }
+          }
+          break;
+        }
+
+        case 'telescope': {
+          slot.object.position.set(ex, ey, ez);
+          slot.object.rotation.y = faceToYaw(e.face);
+          if (slot.accentMat) {
+            const p = 0.5 + 0.5 * Math.sin(this.elapsedTime * 3.4);
+            slot.accentMat.color.setRGB(0.3 + 0.45 * p, 0.9 + 0.1 * p, 1.0);
+          }
+          break;
+        }
+
+        case 'sprite': {
+          if (slot.spriteMat) {
+            const key = this.resolveEntitySpriteKey(e, this.elapsedTime);
+            if (key) {
+              const uv = this.sprites.getEntityUV(key);
+              (slot.spriteMat.uniforms.uUvRect.value as THREE.Vector4).set(uv.u0, uv.v0, uv.u1, uv.v1);
+            }
+            const yOff = e.type === 'Bell' ? 0.85 : e.type === 'Villager' ? 0.62 : 0.52;
+            slot.object.position.set(ex, ey + yOff, ez);
+            slot.object.rotation.set(0, yaw, 0);
+          }
+          break;
+        }
       }
     }
 
-    // 6. Update Ambient & Event Particles
+    // 6. Update Ambient Particles + Atmospheric Biome Weather (Rain / Lava Embers / Memory Void Motes)
     this.particles.spawnAmbient(level, state, dtSec);
     this.particles.update(dtSec);
+    this.biomeWeather.update(level, state, dtSec);
 
     // 7. Update Active Camera (Orthographic Diorama OR 75° First-Person)
     const activeCamera = this.updateCamera(state, alpha, px, py, pz);
@@ -1235,6 +2443,7 @@ export class FezRenderer implements RendererController {
     this.clearCurrentLevel();
     this.dotVisual.dispose();
     this.particles.dispose();
+    this.biomeWeather.dispose();
     this.atlas.dispose();
     this.sprites.dispose();
     this.trixelMaterial.dispose();
@@ -1249,6 +2458,8 @@ export class FezRenderer implements RendererController {
     this.postQuadGeo.dispose();
     this.sharedCubeGeo.dispose();
     this.sharedCubeEdges.dispose();
+    this.sharedCylinderGeo.dispose();
+    this.sharedTorusGeo.dispose();
     this.glowHaloTexture?.dispose();
     this.renderTarget.dispose();
     this.renderer.dispose();
