@@ -28,7 +28,7 @@ export interface LanternGlowPoint {
 
 export interface AnimatedArtPart {
   mesh: THREE.Object3D;
-  kind: 'windmill_blades' | 'warp_ring' | 'orrery_ring' | 'clock_hand';
+  kind: 'windmill_blades' | 'warp_ring' | 'orrery_ring' | 'clock_hand' | 'bell_swing';
   speed: number;
 }
 
@@ -572,8 +572,6 @@ function appendArtObject(
     case 'bell_frame': {
       const wood = face('wood_plank', 'side');
       const stone = face('stone_block', 'side');
-      const bronze = art('art_bell_bronze');
-      const gold = art('art_gold_metal');
       const pw = 0.32;
       // Stone footings + tall timber gantry posts
       box(-hx, 0, -hz, -hx + pw, 0.4, -hz + pw, stone, stone, stone);
@@ -586,11 +584,29 @@ function appendArtObject(
       box(hx - pw + 0.04, 0.4, hz - pw + 0.04, hx - 0.04, sy, hz - 0.04, wood, wood, wood);
       // Top crossbeam & pagoda roof cap
       box(-hx * 1.08, sy - 0.38, -hz * 1.08, hx * 1.08, sy, hz * 1.08, face('roof_shingle'), wood, wood);
-      // Iconic sculpted bronze bell hanging at center!
+      // Iconic sculpted bronze bell hanging at center in its own swing pivot group!
       const bw = Math.min(hx, hz) * 0.56;
-      box(-bw * 0.35, sy * 0.72, -bw * 0.35, bw * 0.35, sy - 0.38, bw * 0.35, gold, bronze, bronze);
-      box(-bw * 0.68, sy * 0.44, -bw * 0.68, bw * 0.68, sy * 0.74, bw * 0.68, bronze, bronze, bronze, 0.25);
-      box(-bw * 0.92, sy * 0.26, -bw * 0.92, bw * 0.92, sy * 0.46, bw * 0.92, bronze, gold, bronze, 0.35);
+      const bellPivot = new THREE.Group();
+      bellPivot.position.set(x, y + sy - 0.38, z);
+      const bellBronzeMat = new THREE.MeshBasicMaterial({ color: 0xdfa028 });
+      const bellGoldMat = new THREE.MeshBasicMaterial({ color: 0xffd24c });
+      const bellDarkMat = new THREE.MeshBasicMaterial({ color: 0x8f5d14 });
+      const crownGeo = new THREE.BoxGeometry(bw * 0.7, sy * 0.24, bw * 0.7);
+      const bodyGeo = new THREE.BoxGeometry(bw * 1.3, sy * 0.32, bw * 1.3);
+      const lipGeo = new THREE.BoxGeometry(bw * 1.75, sy * 0.18, bw * 1.75);
+      const clapperGeo = new THREE.BoxGeometry(bw * 0.42, sy * 0.14, bw * 0.42);
+      const crown = new THREE.Mesh(crownGeo, bellDarkMat);
+      crown.position.y = -sy * 0.14;
+      const body = new THREE.Mesh(bodyGeo, bellBronzeMat);
+      body.position.y = -sy * 0.36;
+      const lip = new THREE.Mesh(lipGeo, bellGoldMat);
+      lip.position.y = -sy * 0.56;
+      const clapper = new THREE.Mesh(clapperGeo, bellDarkMat);
+      clapper.position.y = -sy * 0.67;
+      bellPivot.add(crown, body, lip, clapper);
+      root.add(bellPivot);
+      disposables.push(crownGeo, bodyGeo, lipGeo, clapperGeo, bellBronzeMat, bellGoldMat, bellDarkMat);
+      animatedParts.push({ mesh: bellPivot, kind: 'bell_swing', speed: 1 });
       break;
     }
 
@@ -790,12 +806,12 @@ function appendDoorFrames(
             : -Math.PI * 0.5;
     const trim = d.isWarpGate || d.isStargate ? cy : d.locked || d.requiredCubes ? gold : stone;
     const em = d.isWarpGate || d.isStargate ? 0.9 : 0.18;
-    // Recessed doorway jambs & lintel centered at (d.x, d.y, d.z)
-    acc.pushBox(d.x - 0.62, d.y, d.z - 0.18, d.x - 0.42, d.y + 1.95, d.z + 0.18, trim, trim, trim, em, yaw, d.x, d.z);
-    acc.pushBox(d.x + 0.42, d.y, d.z - 0.18, d.x + 0.62, d.y + 1.95, d.z + 0.18, trim, trim, trim, em, yaw, d.x, d.z);
-    acc.pushBox(d.x - 0.68, d.y + 1.85, d.z - 0.22, d.x + 0.68, d.y + 2.15, d.z + 0.22, trim, trim, trim, em, yaw, d.x, d.z);
+    // Recessed doorway jambs & lintel pushed cleanly behind threshold so player is never occluded at spawn!
+    acc.pushBox(d.x - 0.62, d.y, d.z - 0.56, d.x - 0.42, d.y + 1.95, d.z - 0.22, trim, trim, trim, em, yaw, d.x, d.z);
+    acc.pushBox(d.x + 0.42, d.y, d.z - 0.56, d.x + 0.62, d.y + 1.95, d.z - 0.22, trim, trim, trim, em, yaw, d.x, d.z);
+    acc.pushBox(d.x - 0.68, d.y + 1.85, d.z - 0.60, d.x + 0.68, d.y + 2.15, d.z - 0.18, trim, trim, trim, em, yaw, d.x, d.z);
     // Dark recessed threshold interior
-    acc.pushBox(d.x - 0.42, d.y + 0.02, d.z - 0.12, d.x + 0.42, d.y + 1.85, d.z + 0.06, dark, dark, dark, em * 0.5, yaw, d.x, d.z);
+    acc.pushBox(d.x - 0.42, d.y + 0.02, d.z - 0.54, d.x + 0.42, d.y + 1.85, d.z - 0.36, dark, dark, dark, em * 0.5, yaw, d.x, d.z);
 
     if (d.isWarpGate || d.isStargate) {
       glows.push({ x: d.x, y: d.y + 1.0, z: d.z, color: '#38f2ff', radius: 1.9 });

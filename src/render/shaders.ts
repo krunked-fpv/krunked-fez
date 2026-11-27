@@ -342,22 +342,55 @@ const SKY_FRAG = /* glsl */ `
       }
     }
 
-    // Stylized flat-shaded FEZ pixel cloud bands drifting peacefully
-    float cloudBandY = abs(pxGrid.y - 0.58);
-    if (cloudBandY < 0.22) {
-      float cx = fract(pxGrid.x + uTime * 0.0045 + yawShift * 0.4);
-      float c1 = sin(cx * 18.8495) * 0.5 + 0.5;
-      float c2 = sin(cx * 37.699 + 1.7) * 0.5 + 0.5;
-      float heightProfile = (c1 * 0.048 + c2 * 0.028);
-      float baseLine = 0.48 + 0.05 * step(0.5, fract(cx * 2.0));
-      if (pxGrid.y > baseLine && pxGrid.y < baseLine + heightProfile) {
-        vec3 cloudCol = mix(
-          mix(vec3(1.0, 0.99, 0.96), uHorizonColor * 1.15, 0.28),
-          uZenithColor * 1.35 + vec3(0.05, 0.06, 0.12),
-          uNightFactor
-        );
-        sky = mix(sky, cloudCol, 0.62 * (1.0 - uNightFactor * 0.55));
-      }
+    // Stylized flat-shaded FEZ pixel cumulus clouds (2 seamless periodic parallax layers)
+    float cloudAlpha = 0.0;
+    float cloudShade = 0.0;
+
+    // Layer 1 (farther, higher soft cumulus bands)
+    float c1x = fract(pxGrid.x + uTime * 0.0026 + yawShift * 0.25);
+    float a1 = c1x * 6.2831853;
+    float raw1 = max(0.0,
+      sin(a1 * 2.0 + 0.4) * 0.55 +
+      cos(a1 * 4.0 - 0.9) * 0.30 +
+      sin(a1 * 6.0 + 2.1) * 0.18 - 0.06
+    );
+    float puff1 = pow(clamp(raw1, 0.0, 1.0), 0.62) * 0.062;
+    float base1 = 0.58;
+    float top1 = base1 + puff1;
+    if (pxGrid.y >= base1 && pxGrid.y < top1) {
+      cloudAlpha = 0.42;
+      cloudShade = smoothstep(base1, base1 + 0.018, pxGrid.y);
+    }
+
+    // Layer 2 (closer, broad rounded flat-bottom FEZ cumulus terraces)
+    float c2x = fract(pxGrid.x + uTime * 0.0048 + yawShift * 0.45 + 0.37);
+    float a2 = c2x * 6.2831853;
+    float raw2 = max(0.0,
+      sin(a2 * 2.0 - 0.6) * 0.58 +
+      cos(a2 * 4.0 + 1.1) * 0.28 +
+      sin(a2 * 6.0 + 0.3) * 0.16 - 0.08
+    );
+    float puff2 = pow(clamp(raw2, 0.0, 1.0), 0.58) * 0.072;
+    float base2 = 0.46;
+    float top2 = base2 + puff2;
+    if (pxGrid.y >= base2 && pxGrid.y < top2) {
+      cloudAlpha = 0.72;
+      cloudShade = smoothstep(base2, base2 + 0.018, pxGrid.y);
+    }
+
+    if (cloudAlpha > 0.01) {
+      vec3 cloudTop = mix(
+        mix(vec3(1.0, 0.99, 0.97), uSunColor, 0.14),
+        uZenithColor * 1.4 + vec3(0.06, 0.08, 0.15),
+        uNightFactor
+      );
+      vec3 cloudBot = mix(
+        mix(uHorizonColor * 0.94, vec3(0.84, 0.92, 0.99), 0.5),
+        uZenithColor * 1.15 + vec3(0.03, 0.04, 0.09),
+        uNightFactor
+      );
+      vec3 cloudCol = mix(cloudBot, cloudTop, cloudShade);
+      sky = mix(sky, cloudCol, cloudAlpha * (1.0 - uNightFactor * 0.52));
     }
 
     // Storm lightning flash
@@ -518,7 +551,7 @@ const POST_VERT = /* glsl */ `
 
 const POST_FRAG = /* glsl */ `
   uniform sampler2D uScene;
-  uniform int uColorSwap; // 0=None, 1=VirtualBoy, 2=Gameboy, 3=Cmyk
+  uniform float uColorSwap; // 0=None, 1=VirtualBoy, 2=Gameboy, 3=Cmyk
   uniform float uFirstPerson;
 
   varying vec2 vUv;
@@ -546,7 +579,7 @@ const POST_FRAG = /* glsl */ `
 
     vec3 lin = texture2D(uScene, clamp(uv, 0.0, 1.0)).rgb * vig;
 
-    if (uColorSwap == 0) {
+    if (uColorSwap < 0.5) {
       gl_FragColor = vec4(lin, 1.0);
       #include <colorspace_fragment>
       return;
@@ -556,19 +589,19 @@ const POST_FRAG = /* glsl */ `
     float luma = dot(srgb, vec3(0.299, 0.587, 0.114));
     vec3 outSrgb = srgb;
 
-    if (uColorSwap == 1) {
+    if (uColorSwap < 1.5) {
       // VirtualBoy 4-level red phosphor palette
       if (luma < 0.22) outSrgb = vec3(0.05, 0.0, 0.0);
       else if (luma < 0.48) outSrgb = vec3(0.36, 0.02, 0.02);
       else if (luma < 0.74) outSrgb = vec3(0.72, 0.05, 0.05);
       else outSrgb = vec3(1.0, 0.14, 0.12);
-    } else if (uColorSwap == 2) {
+    } else if (uColorSwap < 2.5) {
       // Classic Gameboy DMG 4-shade olive palette
       if (luma < 0.25) outSrgb = vec3(0.059, 0.220, 0.059);
       else if (luma < 0.50) outSrgb = vec3(0.188, 0.384, 0.188);
       else if (luma < 0.75) outSrgb = vec3(0.545, 0.675, 0.059);
       else outSrgb = vec3(0.608, 0.737, 0.059);
-    } else if (uColorSwap == 3) {
+    } else {
       // CMYK crisp retro print separation palette
       float c = 1.0 - srgb.r;
       float m = 1.0 - srgb.g;

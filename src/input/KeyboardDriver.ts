@@ -279,7 +279,7 @@ export class KeyboardDriver {
       return;
     }
     const action = this.codeToAction.get(code);
-    if (action || !MODIFIER_ONLY_CODES.has(code)) {
+    if (code !== 'F9' && (action || !MODIFIER_ONLY_CODES.has(code))) {
       this.activityPending = true;
       this.onActivity?.();
     }

@@ -324,6 +324,7 @@ export class FezRenderer implements RendererController {
   private viewportW = 1280;
   private viewportH = 720;
   private elapsedTime = 0;
+  private bellSwingAmplitude = 0;
   private lastDrawCalls = 0;
   private lastScaleMode: RenderSettings['scaleMode'] = 'full_aspect';
 
@@ -362,10 +363,12 @@ export class FezRenderer implements RendererController {
 
     // Fullscreen sky quad scene (drawn first behind world)
     this.skyScene = new THREE.Scene();
-    this.skyCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.skyCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
     this.skyMaterial = createSkyDomeMaterial();
     this.skyQuadGeo = new THREE.PlaneGeometry(2, 2);
-    this.skyScene.add(new THREE.Mesh(this.skyQuadGeo, this.skyMaterial));
+    const skyMesh = new THREE.Mesh(this.skyQuadGeo, this.skyMaterial);
+    skyMesh.frustumCulled = false;
+    this.skyScene.add(skyMesh);
 
     // World cameras
     this.orthoCamera = new THREE.OrthographicCamera(
@@ -430,10 +433,12 @@ export class FezRenderer implements RendererController {
 
     // Post-process scene (ColorSwap + 75° First-Person subtle vignette)
     this.postScene = new THREE.Scene();
-    this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
     this.postMaterial = createPostProcessMaterial();
     this.postQuadGeo = new THREE.PlaneGeometry(2, 2);
-    this.postScene.add(new THREE.Mesh(this.postQuadGeo, this.postMaterial));
+    const postMesh = new THREE.Mesh(this.postQuadGeo, this.postMaterial);
+    postMesh.frustumCulled = false;
+    this.postScene.add(postMesh);
 
     this.renderTarget = new THREE.WebGLRenderTarget(1280, 720, {
       magFilter: THREE.NearestFilter,
@@ -737,7 +742,8 @@ export class FezRenderer implements RendererController {
       case 'Owl':
         return Math.floor(time * 1.4 + e.phaseOffset) % 5 === 0 ? 'owl_1' : 'owl_0';
       case 'Bell':
-        return 'bell';
+        // Rendered by the sculpted 3D hanging bronze bell inside bell_frame ArtObject (avoid double sprite!)
+        return null;
       case 'SkeletonKey':
         return 'skeleton_key';
       case 'Artifact':
@@ -919,9 +925,12 @@ export class FezRenderer implements RendererController {
         case 'collect_heart':
           this.particles.spawnBurst('sparkle', ev.pos, 22, 1.45);
           break;
+        case 'bell_hit':
+          this.bellSwingAmplitude = Math.min(0.45, this.bellSwingAmplitude + 0.34);
+          this.particles.spawnBurst('anticube', ev.pos, 20, 1.4);
+          break;
         case 'collect_anticube':
         case 'puzzle_solved':
-        case 'bell_hit':
         case 'jetpack_unlock':
           this.particles.spawnBurst('anticube', ev.pos, 20, 1.4);
           break;
@@ -976,8 +985,17 @@ export class FezRenderer implements RendererController {
         } else if (p.kind === 'orrery_ring') {
           p.mesh.rotation.x += dtSec * p.speed * 0.7;
           p.mesh.rotation.y += dtSec * p.speed;
+        } else if (p.kind === 'bell_swing') {
+          const swing = Math.sin(this.elapsedTime * 7.5) * this.bellSwingAmplitude;
+          p.mesh.rotation.z = swing;
+          p.mesh.rotation.x = swing * 0.35;
         }
       }
+    }
+    if (this.bellSwingAmplitude > 0.001) {
+      this.bellSwingAmplitude *= Math.exp(-2.2 * dtSec);
+    } else {
+      this.bellSwingAmplitude = 0;
     }
 
     // 2. Sync water level (e.g. Sewer Valve raises/lowers water)
@@ -1011,12 +1029,12 @@ export class FezRenderer implements RendererController {
     this.playerMesh.rotation.set(0, yaw, 0);
     this.playerMesh.visible = !state.firstPerson.active;
 
-    // Behind-wall Silhouette Cutout clone (always synced; depthFunc=GreaterDepth draws ONLY occluded pixels!)
+    // Behind-wall Silhouette Cutout clone (active ONLY when truly behind a foreground block so doors/posts never darken hero!)
     (this.silhouetteMat.uniforms.uUvRect.value as THREE.Vector4).set(pUv.u0, pUv.v0, pUv.u1, pUv.v1);
     this.silhouetteMat.uniforms.uFlipX.value = flipX;
     this.silhouetteMesh.position.set(heroX, heroY, heroZ);
     this.silhouetteMesh.rotation.set(0, yaw, 0);
-    this.silhouetteMesh.visible = !state.firstPerson.active;
+    this.silhouetteMesh.visible = !state.firstPerson.active && state.player.inBackground;
 
     // 4. Floating Iridescent Rotating 3D Dot Tesseract Companion
     const dx = THREE.MathUtils.lerp(state.dot.prevPos.x, state.dot.pos.x, alpha);

@@ -19,6 +19,7 @@ export class DebugDrawer {
   private roomSelect: HTMLSelectElement;
   private timeRange: HTMLInputElement;
   private visible = false;
+  private lastSyncedRoomId = '';
   private readonly onKeyDown: (e: KeyboardEvent) => void;
 
   constructor(root: HTMLElement, bridge: DebugBridge) {
@@ -164,6 +165,17 @@ export class DebugDrawer {
     utilRow.append(
       this.makeButton('STEP +1', () => this.bridge.stepTicks(1)),
       this.makeButton('STEP +60', () => this.bridge.stepTicks(60)),
+      this.makeButton('TOUCH ON', () => {
+        window.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            pointerType: 'touch',
+            pointerId: 99,
+            clientX: 200,
+            clientY: 500,
+            bubbles: true,
+          }),
+        );
+      }),
       this.makeButton('RESET SAVE', () => this.bridge.resetSave()),
     );
     this.panel.appendChild(utilRow);
@@ -210,12 +222,16 @@ export class DebugDrawer {
 
   public refreshRoomOptions(): void {
     const ids = this.bridge.getRoomIds();
+    const prev = this.roomSelect.value || this.lastSyncedRoomId;
     this.roomSelect.innerHTML = '';
     for (const id of ids) {
       const opt = document.createElement('option');
       opt.value = id;
       opt.textContent = id;
       this.roomSelect.appendChild(opt);
+    }
+    if (prev && ids.includes(prev)) {
+      this.roomSelect.value = prev;
     }
   }
 
@@ -240,7 +256,8 @@ export class DebugDrawer {
       `CUBES: ${s.inventory.goldenCubes}/32  ANTI: ${s.inventory.antiCubes}/32  BITS: ${s.inventory.cubeBits}/8\n` +
       `KEYS: ${s.inventory.keys}  ART: ${s.inventory.artifacts.length}/4  HEARTS: ${s.inventory.heartCubes}/3  OWLS: ${s.inventory.owls.length}/4\n` +
       `HASH: ${m.stateHash}  PACK: ${m.assetPackMode}  DC: ${m.drawCalls}`;
-    if (this.roomSelect.value !== m.roomId) {
+    if (this.lastSyncedRoomId !== m.roomId) {
+      this.lastSyncedRoomId = m.roomId;
       this.roomSelect.value = m.roomId;
     }
     this.timeRange.value = m.timeOfDayHours.toFixed(2);

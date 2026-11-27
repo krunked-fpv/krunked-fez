@@ -68,17 +68,17 @@ function formatClock(hours: number): string {
 }
 
 function getControlHintString(gamepad: GamepadSnapshot): string {
-  if (!gamepad.connected) {
+  if (!gamepad.connected || !gamepad.calibrated) {
     return 'MOVE: WASD/ARROWS  |  JUMP: SPACE  |  ROTATE: Q / E  |  ACT: F  |  MAP: TAB  |  PAUSE: ESC';
   }
   const style: GamepadGlyphStyle = gamepad.glyphStyle;
   if (style === 'playstation') {
-    return 'MOVE: L-STICK  |  JUMP: CROSS  |  ROTATE: L1/R1 or L2/R2  |  ACT: SQUARE  |  MAP: TOUCHPAD  |  PAUSE: OPTIONS';
+    return 'WASD / L-STICK  |  JUMP: SPACE / CROSS  |  ROTATE: Q/E / L1-R1  |  ACT: F / SQ  |  MAP: TAB  |  PAUSE: ESC';
   }
   if (style === 'switch') {
-    return 'MOVE: L-STICK  |  JUMP: B  |  ROTATE: L/R or ZL/ZR  |  ACT: Y  |  MAP: MINUS  |  PAUSE: PLUS';
+    return 'WASD / L-STICK  |  JUMP: SPACE / B  |  ROTATE: Q/E / L-R  |  ACT: F / Y  |  MAP: TAB  |  PAUSE: ESC';
   }
-  return 'MOVE: L-STICK  |  JUMP: A  |  ROTATE: LB/RB or LT/RT  |  ACT: X  |  MAP: BACK  |  PAUSE: START';
+  return 'WASD / L-STICK  |  JUMP: SPACE / A  |  ROTATE: Q/E / LB-RB  |  ACT: F / X  |  MAP: TAB  |  PAUSE: ESC';
 }
 
 export class UiManager implements UiController {
